@@ -15,21 +15,10 @@ def plot_feature_balance(
     exposure_status_col: str = 'exposure_status',
     normalize: bool = True
 ):
-    """
-    Plot feature distributions before and optionally after matching.
+    """Plot one feature's distribution by exposure status, before and optionally after matching.
 
-    Parameters
-    ----------
-    cohort_before : pd.DataFrame
-        The DataFrame containing the cohort data *before* matching.
-    feature : str
-        The name of the feature column to plot.
-    cohort_after : pd.DataFrame, optional
-        The DataFrame containing the cohort data *after* matching.
-    exposure_status_col : str, optional
-        The column name for the exposure status. Defaults to 'exposure_status'.
-    normalize : bool, optional
-        Whether to normalize distributions. Defaults to True.
+    Categorical features are drawn as bar charts, numeric ones as histograms with KDE.
+    ``normalize`` plots proportions or densities instead of counts.
     """
     if feature not in cohort_before.columns:
         raise ValueError(f"Feature '{feature}' not found in the 'before' cohort.")
@@ -135,51 +124,22 @@ def plot_pca_threshold(data,
                        batch_size=None,
                        variance_threshold=0.95,
                        random_state=404):
-    """
-    Compute PCA on the input data and, optionally, produce an elbow plot that includes
-    a cutoff based on a given cumulative explained variance threshold.
+    """Fit PCA and find how many components reach ``variance_threshold`` cumulative explained variance.
 
-    Determines the number of principal components needed to capture the desired
-    variance and can be used to reduce the matching feature space.
+    Parameters
+    ----------
+    data : DataFrame or ndarray
+        Feature matrix, samples by features.
+    plot : bool
+        Draw a scree plot with the cutoff marked.
+    return_pca : bool
+        Return ``(pca, cutoff_idx)``; otherwise return None.
+    sample_fraction : float in (0, 1]
+        Fit on a random subsample of rows.
+    incremental : bool
+        Use ``IncrementalPCA``; ``batch_size`` defaults to ``n_samples // 10``, clipped to [10, 1000].
 
-    Parameters:
-   --------
-    data : pandas.DataFrame or numpy.ndarray
-        The feature matrix (samples x features).
-
-    max_components : int, default=42
-        Maximum number of principal components to compute.
-
-    plot : bool, default=True
-        If True, plot the elbow (scree) plot.
-
-    return_pca : bool, default=True
-        If True, return the fitted PCA along with the cutoff index.
-
-    sample_fraction : float in (0, 1], default=1.0
-        Fraction of the data to sample for PCA (for very large datasets).
-
-    incremental : bool, default=False
-        If True, uses IncrementalPCA to handle large datasets.
-
-    batch_size : int, default=None
-        Batch size for IncrementalPCA. If None, set to a default proportional to the data size.
-
-    variance_threshold : float, default=0.95
-        The target cumulative explained variance (e.g., 0.95 for 95%). A vertical line and
-        annotation will indicate the first component where this threshold is exceeded.
-
-    random_state : int, default=404
-        Random seed for reproducibility.
-
-    Returns:
-   -----
-    If return_pca is True:
-        pca : PCA or IncrementalPCA object
-            The fitted PCA model.
-        cutoff_idx : int
-            The number of components required to reach the specified variance threshold.
-    Otherwise, returns None.
+    ``cutoff_idx`` is the number of components needed to reach the threshold.
     """
     if isinstance(data, pd.DataFrame):
         X = data.values

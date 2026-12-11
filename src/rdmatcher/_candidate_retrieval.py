@@ -58,7 +58,8 @@ def _bounded_competition(indices, horizons, degree, candidates, ratio,
                          lower_bounds, visit_budget, work):
     """Certify unresolved rows on one snapshot of the activated prefixes."""
     certified = np.zeros(len(horizons), dtype=np.bool_)
-    # One control alone can expose too many distinct competitors.
+    # A control shared by more than limit + 1 cases already exposes too many
+    # competitors; rule such rows out before building incidence lists.
     requested = np.zeros(len(degree), dtype=np.bool_)
     plausible = []
     for row in candidates:
@@ -216,8 +217,8 @@ class CandidatePrefixChanged(RuntimeError):
 
 def candidate_masks(indices, distances, usage, threshold, safe_matches, fuzzy_limit=None):
     """Classify an active prefix, stopping at its rth safe or first rejected edge."""
-    # The former scalar loop converted each cost to Python float before its
-    # threshold comparison. Keep that float64 comparison for float32 inputs.
+    # Compare in float64 so float32 costs are not tested against a threshold
+    # rounded to float32.
     costs = distances.astype(np.float64, copy=False)
     eligible = (indices >= 0) & np.isfinite(costs) & (costs <= threshold)
     fuzzy = np.zeros(len(indices), dtype=bool)
@@ -344,7 +345,8 @@ class LazyNeighbors:
         lower_bounds = np.zeros(count, dtype=np.int32)
         work = np.zeros(2, dtype=np.int64)
         last_check_edges = initial_edges
-        # Short prefixes can resolve cascades before expansion becomes costly.
+        # Run unbounded checks until this many edges are activated; short prefixes
+        # often resolve cascades cheaply.
         budget_start = count * min(1024, max(1, cap // 16))
         competitor_visits = skipped_checks = budget_hits = 0
         changed_at = np.zeros(controls if competition else 0, dtype=np.int32)
@@ -425,8 +427,8 @@ class LazyNeighbors:
             return
         exact_prefix = bool(getattr(self, "provider", None)
                             and getattr(self.provider, "exact_prefix", False))
-        # Every distance provider starts with the actual requested prefix.
-        # Grow only cases whose expansion consumes their cached neighbors.
+        # The first fetch is exactly the requested prefix; refetches of rows that
+        # exhausted their cache grow geometrically.
         growth = getattr(getattr(self, 'provider', None), 'prefix_growth', 2)
         targets = np.where(self.loaded[rows] == 0, required,
                            np.maximum(required, self.loaded[rows] * growth))
@@ -446,6 +448,8 @@ class LazyNeighbors:
                 if exact_prefix or distances.shape[1] == self.cap:
                     self._store(batch, distances, indices)
                 else:
+                    # The extra column detects a prefix that ends inside a distance tie.
+                    # Tied rows are refetched until the tie closes or the cap is reached.
                     boundary_tie = distances[:, int(target) - 1] == distances[:, int(target)]
                     self._store(
                         batch[~boundary_tie], distances[~boundary_tie, :target],

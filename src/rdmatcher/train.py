@@ -21,7 +21,7 @@ logger = logging.getLogger('rdmatcher.train')
 
 
 def _get_encoded_features(df, features, drop_first=True):
-    """Helper to One-Hot Encode categorical features just for the model matrix."""
+    """One-hot encode object and category columns of ``df[features]`` for the model matrix."""
     X = df[features].copy()
     cat_cols = X.select_dtypes(include=['object', 'category']).columns
 
@@ -32,12 +32,14 @@ def _get_encoded_features(df, features, drop_first=True):
 
 
 def build_psm_model_matrix(df, original_to_processed: Optional[Dict[str, List[str]]], processed_df, formula_terms: Optional[List[Tuple[str, ...]]], processed_to_original: Optional[Dict[str, str]] = None):
-    """
-    Build a modeling DataFrame (X) for propensity score modeling.
-    - original_to_processed: dict mapping original feature -> list of processed cols
-    - processed_df: DataFrame with processed columns (one-hoted etc)
-    - formula_terms: list of tuples (terms parsed) from formula.parse_formula
-    Returns: X_model (DataFrame), metadata: mapping info
+    """Build the propensity design matrix from ``formula_terms`` (output of ``parse_formula``).
+
+    A term name may be an original feature, which expands to all of its processed columns, or a
+    single processed column; using both forms for the same feature is an error. Interaction terms
+    become products of every combination of the expanded columns. Missing values are filled with 0.
+
+    Returns ``(X, meta)``, where ``meta`` lists the main-effect and interaction columns and the
+    original-to-processed mapping used.
     """
     processed_to_original = processed_to_original or {}
     original_to_processed = original_to_processed or {}
@@ -157,29 +159,23 @@ def propensity_logits_simple(df_in, exposure_status, all_features,
                              estimator=None,
                              estimator_kwargs: Optional[Dict] = None,
                              **kwargs):
-    """
-    Calculate propensity scores/logits with support for Bagging, Downsampling,
-    and Hard Negative Mining within a unified API.
+    """Fit a propensity model and add ``propensity_score`` and ``propensity_logit`` to ``df_in``.
 
-    Strategies (Priority Order):
-    1. n_hard_mining: Uses 2-step mining (Scout -> Filter -> Final Refined Model).
-    2. n_bags: Uses Ensemble Bagging (Average of k models).
-    3. downsample_ratio: Uses simple random downsampling (Train subset -> Predict All).
-    4. Default: Standard Logistic Regression on full dataset.
+    At most one training strategy may be set:
 
-    Args:
-        df_in (pd.DataFrame): Input DataFrame.
-        exposure_status (str): Binary column name.
-        all_features (list): List of feature names.
-        downsample_ratio (float): Ratio of Controls:Cases for simple downsampling.
-                                  e.g., 5.0 means 5 controls per 1 case.
-        n_bags (int): Number of bags for ensemble.
-        n_hard_mining (int): Number of "hard" controls to mine for the final model.
-                             e.g., 2000.
-        **kwargs: Passed to LogisticRegression (e.g., class_weight).
+    - ``n_hard_mining``: fit a scout model on cases plus up to 10 random controls per case, then
+      refit on cases plus the ``n_hard_mining`` controls with the highest scout scores.
+    - ``n_bags``: split controls into ``n_bags`` disjoint chunks, fit cases plus each chunk, and
+      average the scores and logits.
+    - ``downsample_ratio``: fit on cases plus ``downsample_ratio`` random controls per case.
+    - none: fit on the full cohort.
 
-    Returns:
-        tuple: (df_in with columns added, Series of logits)
+    The default estimator is an unpenalized ``LogisticRegression`` (``C=inf``, newton-cholesky,
+    ``tol=1e-10``); ``estimator_kwargs`` and extra keyword arguments override its settings.
+    With ``formula_terms`` the design matrix comes from ``build_psm_model_matrix``. Convergence
+    warnings and non-finite coefficients or scores raise ``RuntimeError``.
+
+    Returns ``(df_in, logits, meta)``; ``df_in`` is modified in place.
     """
     if debug:
         logger.setLevel(logging.DEBUG)
@@ -338,14 +334,14 @@ def propensity_logits_simple(df_in, exposure_status, all_features,
 
 
 def _safe_slice(X, indices):
-    """Helper to slice X whether it's a DataFrame or numpy array/sparse matrix"""
+    """Select rows by position from a DataFrame, array or sparse matrix."""
     if hasattr(X, "iloc"):
         return X.iloc[indices]
     return X[indices]
 
 
 def _train_bagged_ensemble(X, y, n_bags, random_state, **kwargs):
-    """Helper for bagging strategy"""
+    """Fit one model per disjoint control chunk (all cases in each) and average scores and logits."""
     estimator = kwargs.pop('estimator', LogisticRegression)
     estimator_kwargs = kwargs.pop('estimator_kwargs', {})
     base_model = estimator(random_state=random_state, **estimator_kwargs)

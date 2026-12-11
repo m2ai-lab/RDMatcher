@@ -1,4 +1,4 @@
-"""Sparse candidate-graph representation used by RDMatcher integrations."""
+"""Sparse case-by-control candidate graph."""
 
 from dataclasses import dataclass
 import numpy as np
@@ -7,11 +7,10 @@ from scipy.sparse import csr_matrix
 
 @dataclass
 class CandidateGraph:
-    """A case-by-control candidate network with distances and ID mappings.
+    """Case-by-control candidate edges with distances and ID mappings.
 
-    ``matrix[i, j]`` is the precomputed distance from ``case_ids[i]`` to
-    ``control_ids[j]``. Missing entries are ineligible edges. The matrix is a
-    SciPy CSR matrix and can be passed to downstream sparse-graph workflows.
+    ``matrix`` is a SciPy CSR matrix whose entry ``[i, j]`` is the distance from
+    ``case_ids[i]`` to ``control_ids[j]``. Missing entries are ineligible edges.
     """
 
     matrix: csr_matrix
@@ -30,10 +29,12 @@ class CandidateGraph:
         return self.matrix.nnz
 
     def for_scipy_sparse_matching(self) -> csr_matrix:
-        """Return edge weights shifted by one for SciPy sparse matching.
+        """Return a copy with edge weights shifted by one for SciPy sparse matching.
 
-        SciPy treats zero weights as absent edges. The shift retains zero-distance
-        edges, but can erase floating-point distinctions between very small costs."""
+        SciPy treats zero weights as absent edges, so the shift keeps zero-distance
+        edges. For computed metrics it can erase floating-point distinctions between
+        very small costs; for precomputed distances, a shift that would round any
+        value raises ``ValueError``."""
         result = self.matrix.copy()
         if self.distance_metric == 'precomputed':
             from .matching import _exact_sparse_weight_shift
@@ -54,7 +55,7 @@ def candidate_graph_from_prefilter(
     distance_metric: str,
     threshold: float,
 ) -> CandidateGraph:
-    """Create a CSR graph from the candidate arrays already produced by RDM."""
+    """Build a CSR candidate graph from per-case prefilter candidate arrays."""
     horizons = np.empty(len(candidate_list), dtype=np.int32)
     counts = np.zeros(len(candidate_list), dtype=np.int64)
     for row, candidates in enumerate(candidate_list):
@@ -70,8 +71,8 @@ def candidate_graph_from_prefilter(
             )
             counts[row] += np.count_nonzero(valid)
 
-    # Build CSR directly: Python objects per edge make large exports much
-    # larger than the candidate arrays and the final sparse matrix combined.
+    # Fill CSR arrays directly; per-edge Python objects would use far more memory
+    # than the candidate arrays and the final matrix combined.
     indptr = np.empty(len(candidate_list) + 1, dtype=np.int64)
     indptr[0] = 0
     np.cumsum(counts, out=indptr[1:])
@@ -95,7 +96,7 @@ def candidate_graph_from_prefilter(
         shape=(len(candidate_list), n_controls),
         dtype=np.float64,
     )
-    # Preserve the COO constructor's duplicate summation and sorted columns.
+    # Sum duplicate edges and sort column indices, as the COO constructor does.
     matrix.sum_duplicates()
     matrix.sort_indices()
     return CandidateGraph(

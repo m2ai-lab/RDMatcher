@@ -1,5 +1,7 @@
 """Neighbor backend adapters for shared prefix loading."""
 import inspect
+from dataclasses import dataclass
+from typing import Optional, Protocol, runtime_checkable
 
 import numpy as np
 from numba import njit
@@ -8,14 +10,120 @@ from sklearn.neighbors import NearestNeighbors
 from sklearn.preprocessing import normalize
 
 from ._precomputed import _ordered_prefix
+from ._tree_probe import tree_difficulty
+from ._scan_backend import cosine_costs, cosine_topm, euclidean_costs, euclidean_topm
+from .options import NeighborSearchOptions
+
+# Factor by which the shared cache deepens a row served by an exact canonical index. Canonical
+# prefixes need no tie widening, so a deep step costs one request.
+CANONICAL_GROWTH = 8
+
+
+@dataclass(frozen=True)
+class PrefixContract:
+    """What a neighbor model promises about the prefixes it returns, and how to load them.
+
+    canonical
+        Prefixes are ordered by (float32 cost, control position) and include every boundary tie
+        resolution the caller needs; when False the caller widens boundary ties itself.
+    growth
+        Factor by which the shared cache grows a row's requested depth.
+    reservoir_depth
+        When set, one backend call computes this many entries per row (for indexes whose call
+        costs about the same at any depth up to this, such as a scan, which evaluates every
+        control anyway); entries beyond the requested width are held back and released only when
+        requested, so the expansion sees exactly the prefixes it asked for.
+    reservoir_block_rows
+        With a reservoir, the number of rows one backend call computes: rows not yet computed are
+        added, in row order, to a first fill so that a scan reads the controls once per block of
+        rows. A row's canonical prefix does not depend on when it is computed.
+    n_controls
+        Size of the control pool.
+    method
+        Name of the retrieval method that answers (reported in the retrieval diagnostics).
+    difficulty
+        Tree difficulty measured when ``auto`` chose the method, else None (diagnostics only).
+    row_independent
+        Each query row's prefix is computed independently of the other rows in a call, without
+        the model's own parallelism, so the caller may split a call across its workers.
+    """
+
+    canonical: bool
+    growth: int
+    n_controls: int
+    method: Optional[str] = None
+    difficulty: Optional[float] = None
+    reservoir_depth: Optional[int] = None
+    reservoir_block_rows: int = 1
+    row_independent: bool = False
+
+
+@runtime_checkable
+class PrefixProvider(Protocol):
+    def prefix_contract(self) -> PrefixContract: ...
+
+
+class PrefixReservoir:
+    """Per-row canonical prefixes computed once at a generous depth and released on request.
+
+    A first fill (rows never computed, at the base depth) also computes the next rows not yet
+    computed, in row order, up to ``block_rows`` rows per backend call; the expansion requests
+    every row once, in row order, before it deepens any.
+    """
+
+    def __init__(self, fetch, depth, n_controls, cap=None, n_rows=0, block_rows=1):
+        self._fetch = fetch
+        self._depth = int(depth)
+        self._n = int(n_controls)
+        self._cap = cap
+        self._n_rows = int(n_rows)
+        self._block_rows = int(block_rows)
+        self._next_row = 0
+        self._rows = {}
+        self.computed_rows = 0
+        self.reused_rows = 0
+
+    def _depth_for(self, count, have):
+        depth = max(count, self._depth, 2 * have)
+        if self._cap is not None:
+            depth = max(count, min(depth, self._cap))
+        return min(depth, self._n)
+
+    def _prefetch(self, need):
+        """``need`` plus rows not yet computed, in row order, up to ``block_rows`` rows."""
+        extra, wanted = [], set(need)
+        while len(need) + len(extra) < self._block_rows and self._next_row < self._n_rows:
+            row = self._next_row
+            self._next_row += 1
+            if row not in self._rows and row not in wanted:
+                extra.append(row)
+        return need + extra
+
+    def prefixes(self, rows, count):
+        """Return (costs, positions) of exactly width ``count`` for each row (``count`` <= n_controls)."""
+        rows = [int(r) for r in rows]
+        need = [r for r in rows if len(self._rows.get(r, ((), ()))[1]) < count]
+        if need:
+            have = max((len(self._rows[r][1]) for r in need if r in self._rows), default=0)
+            depth = self._depth_for(count, have)
+            fetched = self._prefetch(need) if depth == self._depth_for(1, 0) else need
+            costs, ids = self._fetch(np.asarray(fetched), depth)
+            costs, ids = np.asarray(costs), np.asarray(ids)
+            for local, r in enumerate(fetched):
+                self._rows[r] = (costs[local], ids[local])
+            self.computed_rows += len(fetched)
+        self.reused_rows += len(rows) - len(need)
+        costs = np.stack([self._rows[r][0][:count] for r in rows])
+        ids = np.stack([self._rows[r][1][:count] for r in rows])
+        return costs, ids
 
 
 def _neighbor_order(distances, indices):
-    """Stable (float32 cost, int32 control) order using one NumPy integer sort.
+    """Stable (float32 cost, int32 control) order by one integer argsort.
 
-    Map IEEE float bits into numeric order, with equal keys for signed zeros
-    and for all NaNs, matching lexsort. The low word orders signed control IDs.
-    Precomputed float64 costs keep their separate exact-prefix contract.
+    The high word maps IEEE float bits to numeric order, with one key for both signed zeros and
+    one for all NaNs, as lexsort orders them; the low word orders signed control ids. Float64
+    precomputed costs are ordered separately.
     """
     bits = distances.view(np.uint32)
     costs = np.where(bits >> 31, ~bits, bits ^ np.uint32(0x80000000))
@@ -64,79 +172,68 @@ def order_prefix(costs, indices):
     return costs, indices
 
 
-@njit(cache=True)
-def _cosine_costs(queries, controls, indices):
-    costs = np.empty(indices.shape, dtype=np.float32)
-    for row in range(len(queries)):
-        for position in range(indices.shape[1]):
-            similarity = 0.0
-            for feature in range(queries.shape[1]):
-                similarity += queries[row, feature] * controls[indices[row, position], feature]
-            costs[row, position] = min(2.0, max(0.0, 1.0 - similarity))
-    return costs
+class _KDTreeSearch:
+    """Canonical prefixes from a k-d tree, widened across float32 rounding ties at the boundary.
 
+    The tree only proposes candidates; their costs come from the canonical kernels
+    (``euclidean_costs``, ``cosine_costs``), so prefixes do not depend on the tree's own
+    arithmetic. A row is widened by a ball query whenever the tree's next distance does not
+    clear the k-th canonical cost by a margin that covers any accurate evaluation of the
+    distance: relative ``(p + 8) * 2**-48`` (a sum of p squares and a square root in float64
+    errs by at most (p + 2) * 2**-53 relative) plus ``2**-480`` absolute (subnormal squares
+    flushed to zero). Cosine uses its own bound on the dot product (``_error``).
+    """
 
-class IndexedNeighbors:
-    """One Euclidean index for numeric metrics with a Euclidean ordering."""
+    method = 'kd_tree'
+    reservoir_depth = None
+    reservoir_block_rows = 1
 
-    _fit_method = 'kd_tree'
-    prefix_growth = 8
-    exact_prefix = True
-
-    def __init__(self, controls, metric):
-        self.metric = metric
-        self._dimensions = controls.shape[1]
-        self._cosine = metric == 'cosine'
-        reference = self._normalize(controls) if self._cosine else controls
-        self._padding = False
-        if self._cosine:
-            # Dot-product order is Euclidean order when controls have equal norm.
-            # Lift controls that normalize to a short vector onto the unit sphere,
-            # keeping query coordinates zero along that added axis.
+    def __init__(self, reference, cosine, options):
+        self._cosine = cosine
+        self._dimensions = reference.shape[1]
+        self._padded = False
+        if cosine:
+            # Dot-product order is Euclidean order when controls have equal norm. Lift controls
+            # that normalize to a short vector (zero rows) onto the unit sphere with one extra
+            # axis, along which query coordinates are zero.
             norms = np.einsum('ij,ij->i', reference, reference)
             self._error = 16 * (self._dimensions + 2) * np.finfo(np.float64).eps
-            self._padding = bool(np.any(norms < 1 - self._error / 4))
-            if self._padding:
+            self._padded = bool(np.any(norms < 1 - self._error / 4))
+            if self._padded:
                 reference = np.column_stack((reference, np.sqrt(np.maximum(0, 1 - norms))))
         self._index = cKDTree(reference, leafsize=48)
+        self._relative = (self._dimensions + 8) * 2.0 ** -48
+        self.n_controls = self._index.n
 
-    @staticmethod
-    def _normalize(values):
-        return normalize(np.asarray(values, dtype=np.float64), copy=True)
-
-    def prepare_queries(self, queries):
-        if not self._cosine:
-            return np.asarray(queries)
-        unit = self._normalize(queries)
-        if self._padding:
-            unit = np.column_stack((unit, np.zeros(len(unit))))
-        return unit
-
-    def query(self, queries, k, return_distance=True, *, workers=1):
-        n_controls = self._index.n
-        fetch = min(k + 1, n_controls)
+    def query(self, queries, k, workers=1):
+        if self._padded:
+            queries = np.column_stack((queries, np.zeros(len(queries))))
+        fetch = min(k + 1, self.n_controls)
         distances, ids = self._index.query(queries, k=fetch, workers=workers)
         distances = distances.reshape(len(queries), fetch)
         ids = ids.reshape(len(queries), fetch)
         candidates = ids[:, :k]
-        costs = self._costs(queries, distances[:, :k], candidates)
+        costs = self._costs(queries, candidates)
 
         if fetch > k:
+            # A control the tree ranks after k has canonical cost <= cutoff only if its value
+            # before the float32 cast is at most ``upper``; ``lower`` bounds that value below for
+            # every such control, and the ball of ``radius`` contains every control that reaches it.
             cutoff = costs.max(axis=1)
+            upper = np.nextafter(cutoff, np.float32(np.inf), dtype=np.float32).astype(np.float64)
             if self._cosine:
                 norm = np.einsum('ij,ij->i', queries, queries)
                 offset = (1.0 - norm) / 2.0
-                lower = np.maximum(0, distances[:, k] ** 2 / 2.0 + offset - self._error)
-                upper = np.nextafter(cutoff, np.float32(np.inf), dtype=np.float32)
-                radius = np.sqrt(np.maximum(0, 2.0 * (upper.astype(float) - offset + self._error)))
+                lower = distances[:, k] ** 2 / 2.0 + offset - self._error
+                radius = np.sqrt(np.maximum(0, 2.0 * (upper - offset + self._error)))
             else:
-                lower = distances[:, k]
-                radius = np.nextafter(cutoff, np.float32(np.inf), dtype=np.float32)
+                lower = distances[:, k] * (1.0 - 3.0 * self._relative) - 2.0 ** -480
+                radius = upper * (1.0 + 4.0 * self._relative) + 2.0 ** -480
 
-            # The metric can round neighbors on either side of the tree's kth
-            # rank to the same cost. Include the whole boundary before selecting
-            # the lowest control positions, so every returned prefix is nested.
-            for row in np.flatnonzero(lower.astype(np.float32) <= cutoff):
+            # Float32 rounding can give neighbors on either side of the tree's k-th rank the
+            # same cost. Collect the whole boundary tie before taking the lowest control
+            # positions, so prefixes of different depths are nested.
+            for row in np.flatnonzero(lower <= upper):
                 point = queries[row:row + 1]
                 if self._cosine and not np.any(point):
                     candidates[row] = np.arange(k)
@@ -144,27 +241,87 @@ class IndexedNeighbors:
                     continue
                 tied = np.asarray(self._index.query_ball_point(point[0], float(radius[row])),
                                   dtype=np.intp)
-                values = self._boundary_costs(point, tied)
+                values = self._costs(point, tied[None, :])[0]
                 order = _ordered_prefix(values, tied, k)
                 candidates[row] = tied[order]
                 costs[row] = values[order]
 
         return order_prefix(costs, candidates.astype(np.int32))
 
-    def _boundary_costs(self, point, indices):
-        if self._cosine:
-            return self._costs(point, None, indices[None, :])[0]
-        delta = self._index.data[indices] - point
-        return np.sqrt(np.einsum('ij,ij->i', delta, delta)).astype(np.float32)
+    def _costs(self, queries, indices):
+        """Canonical costs of the candidate controls ``indices`` (one row per query)."""
+        kernel = cosine_costs if self._cosine else euclidean_costs
+        data = self._index.data[:, :self._dimensions]
+        return kernel(np.ascontiguousarray(queries[:, :self._dimensions]), data, indices)
 
-    def _costs(self, queries, distances, indices):
+
+class _ExactScanSearch:
+    """Canonical prefixes from one exact compiled scan per query row (no index)."""
+
+    method = 'exact_scan'
+
+    def __init__(self, reference, cosine, options):
+        self._columns = np.ascontiguousarray(np.asarray(reference, dtype=np.float64).T)  # feature-major
+        self._cosine = cosine
+        self._abandon = options.scan_early_abandon
+        self.reservoir_depth = options.scan_depth
+        self.reservoir_block_rows = options.scan_block_rows
+        self.n_controls = self._columns.shape[1]
+
+    def query(self, queries, k, workers=1):
+        queries = np.ascontiguousarray(queries, dtype=np.float64)
         if self._cosine:
-            return _cosine_costs(queries[:, :self._dimensions],
-                                 self._index.data[:, :self._dimensions], indices)
-        return distances.astype(np.float32)
+            return cosine_topm(queries, self._columns, k)
+        return euclidean_topm(queries, self._columns, k, self._abandon)
+
+
+_SEARCHES = {'tree': _KDTreeSearch, 'scan': _ExactScanSearch}
+
+
+class IndexedNeighbors:
+    """Exact canonical prefixes for metrics with a Euclidean ordering: Euclidean, cosine (ordered
+    as Euclidean distance on unit vectors) and Mahalanobis (after whitening).
+
+    ``NeighborSearchOptions.euclidean_index`` picks the search, a k-d tree or an exact scan; both
+    return identical prefixes.
+    """
+
+    def __init__(self, controls, metric, neighbor_search=None):
+        options = neighbor_search if neighbor_search is not None else NeighborSearchOptions.from_environment()
+        self.metric = metric
+        self._cosine = metric == 'cosine'
+        reference = self._normalize(controls) if self._cosine else np.asarray(controls, dtype=np.float64)
+        self.difficulty = None
+
+        def difficulty():
+            self.difficulty = tree_difficulty(reference)
+            return self.difficulty
+        self._search = _SEARCHES[options.euclidean_index(difficulty)](reference, self._cosine, options)
+        self.n_controls = self._search.n_controls
+
+    @property
+    def neighbor_method(self):
+        return self._search.method
+
+    @staticmethod
+    def _normalize(values):
+        return normalize(np.asarray(values, dtype=np.float64), copy=True)
+
+    def prepare_queries(self, queries):
+        return self._normalize(queries) if self._cosine else np.asarray(queries)
+
+    def query(self, queries, k, return_distance=True, *, workers=1):
+        """Canonical (costs, positions) of depth ``k`` for prepared queries."""
+        return self._search.query(queries, min(int(k), self.n_controls), workers)
 
     def kneighbors(self, queries, n_neighbors, *, workers=1):
         return self.query(self.prepare_queries(queries), n_neighbors, workers=workers)
+
+    def prefix_contract(self):
+        return PrefixContract(canonical=True, growth=CANONICAL_GROWTH, n_controls=self.n_controls,
+                              method=self.neighbor_method, difficulty=self.difficulty,
+                              reservoir_depth=self._search.reservoir_depth,
+                              reservoir_block_rows=self._search.reservoir_block_rows, row_independent=True)
 
 
 class PrefixQuery:
@@ -182,21 +339,36 @@ class PrefixQuery:
             or getattr(matcher, 'ps_eligible_sets', None) is not None
         )
         self.cap = cap
-        # Reuse the fitted tree and the session's worker pool. Transforming
-        # wrappers retain their own query contract and compiled metric kernels.
+        # Query a plain NearestNeighbors model's fitted tree directly. Subclasses that
+        # transform their inputs keep their own kneighbors.
         self.tree = (getattr(self.model, '_tree', None)
                      if type(self.model) is NearestNeighbors else None)
         self.queries = matcher.X_exposed
         if isinstance(self.model, IndexedNeighbors):
             self.tree = self.model
             self.queries = self.model.prepare_queries(self.queries)
-        self.exact_prefix = not self.scan and getattr(backend, 'exact_prefix', False)
-        self.prefix_growth = getattr(self.model, 'prefix_growth', 2)
+        if isinstance(self.model, PrefixProvider):
+            contract = self.model.prefix_contract()
+        else:   # no declared contract (sklearn, cosine brute force): caller widens ties, doubling
+            contract = PrefixContract(canonical=False, growth=2, n_controls=len(matcher.X_control),
+                                      method=getattr(backend, '_fit_method', None))
+        self.contract = contract
+        self.exact_prefix = not self.scan and contract.canonical
+        self.prefix_growth = contract.growth
+        self._reservoir = (PrefixReservoir(self._fetch, contract.reservoir_depth, contract.n_controls, cap,
+                                           n_rows=len(self.queries), block_rows=contract.reservoir_block_rows)
+                           if contract.reservoir_depth is not None and not self.scan else None)
         self.map_tasks, self.workers = map_tasks, workers
+        # A fitted sklearn tree answers rows independently too.
+        self.row_independent = contract.row_independent or self.tree is not None
         self.stats = dict(
             backend_calls=0, backend_row_queries=0, backend_fetched_entries=0,
             reused_prefix_rows=0, stored_pool_entries=0,
             prefix_source='stored_cap' if self.scan else 'native_prefix',
+            tree_difficulty=contract.difficulty,
+            # PS-hybrid rows are answered from each case's eligible subset, not by the model's index.
+            neighbor_algorithm=('eligible_subset' if getattr(matcher, 'ps_eligible_sets', None) is not None
+                                else contract.method),
         )
         parameters = inspect.signature(self.model.kneighbors).parameters
         self.options = {}
@@ -210,8 +382,8 @@ class PrefixQuery:
             return self._native_query(rows, count)
         if self.cap is None:
             raise ValueError('A candidate cap is required for stored prefixes')
-        # A scan already evaluates every reference row. Return its complete
-        # capped result once; LazyNeighbors owns it without a second pool.
+        # A scan evaluates every control anyway: return the full capped result once and let
+        # LazyNeighbors own it, with no second pool.
         return self._native_query(rows, self.cap)
 
     def _native_query(self, rows, count):
@@ -231,33 +403,43 @@ class PrefixQuery:
                     owner.X_exposed.iloc[row:row + 1]
                     if hasattr(owner.X_exposed, 'iloc') else owner.X_exposed[row:row + 1]
                 )
-                compact = getattr(self.model, 'kneighbors_subset_positions', None)
-                result = (
-                    compact(query, eligible, k=k, query_position=int(row))
-                    if compact is not None else None
-                )
-                if result is None:
+                if hasattr(self.model, 'kneighbors_subset_positions'):
+                    d, ids = self.model.kneighbors_subset_positions(query, eligible, k=k)
+                else:
                     reference = (
                         owner.X_control.iloc[eligible]
                         if hasattr(owner.X_control, 'iloc') else owner.X_control[eligible]
                     )
-                    result = self.model.kneighbors_subset(
-                        query, reference, k=k, streaming=owner.streaming,
-                        stream_block_size=owner.stream_block_size, **self.options,
-                    )
-                d, ids = result
+                    d, local_ids = self.model.kneighbors_subset(query, reference, k=k, **self.options)
+                    ids = eligible[local_ids]
+                k = d.shape[1]
                 distances[local, :k] = d[0]
-                indices[local, :k] = eligible[ids[0]]
+                indices[local, :k] = ids[0]
             return (distances, indices)
+        if self._reservoir is not None and count < self.contract.n_controls:
+            return self._reservoir_query(np.asarray(rows), int(count))
+        return self._fetch(rows, count)
+
+    def _reservoir_query(self, rows, count):
+        """Exactly the requested canonical prefixes, served from the reservoir. A tie group that
+        straddles the candidate cap is cut canonically, at the lowest control positions."""
+        costs, ids = self._reservoir.prefixes(rows, count)
+        self.stats['scan_rows'] = self._reservoir.computed_rows
+        self.stats['reservoir_reused_rows'] = self._reservoir.reused_rows
+        return costs, ids
+
+    def _fetch(self, rows, count):
         self.stats['backend_calls'] += 1
         self.stats['backend_row_queries'] += len(rows)
         self.stats['backend_fetched_entries'] += len(rows) * count
+        if not self.row_independent or self.workers == 1 or len(rows) == 1:
+            return self._answer(rows, count)
+        blocks = np.array_split(np.asarray(rows), min(self.workers, len(rows)))
+        parts = list(self.map_tasks(lambda block: self._answer(block, count), blocks))
+        return tuple(np.concatenate(values, axis=0) for values in zip(*parts))
+
+    def _answer(self, rows, count):
         query = self.queries.iloc[rows] if hasattr(self.queries, 'iloc') else self.queries[rows]
         if self.tree is not None:
-            chunks = np.array_split(np.asarray(query), min(self.workers, len(rows)))
-            result = list(self.map_tasks(
-                lambda block: self.tree.query(block, k=count, return_distance=True), chunks))
-            if len(result) == 1:
-                return result[0]
-            return tuple(np.concatenate(values, axis=0) for values in zip(*result))
+            return self.tree.query(np.asarray(query), k=count, return_distance=True)
         return self.model.kneighbors(query, n_neighbors=count, **self.options)

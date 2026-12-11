@@ -1,4 +1,4 @@
-# Test-only scalar rule from working commit 775ee13.
+# Scalar reference for RDMatcher._prefilter_candidates, used only by the tests.
 import numpy as np
 from rdmatcher._general_retrieval import DemandNeighbors
 

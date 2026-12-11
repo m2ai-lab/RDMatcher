@@ -33,10 +33,10 @@ class RDMatcher:
         log_file: Optional[str] = None,
         log_to_console: bool = False,
     ):
-        """Build an RDMatcher from authoritative case-by-control costs.
+        """Build an RDMatcher from a precomputed case-by-control cost matrix.
 
-        This is equivalent to constructing ``RDMatcher`` with empty feature
-        lists and the supplied matrix metadata.
+        Equivalent to ``RDMatcher(...)`` with empty feature lists and
+        ``distance_matrix``, ``case_ids`` and ``control_ids`` set.
         """
         return cls(
             pop_df, patient_id_col, exposure_status, [], [],
@@ -261,7 +261,7 @@ class RDMatcher:
 
 
     def _process_features(self):
-        """Preprocess features by converting datetime to numeric values, binning (optional),"""
+        """Fit the preprocessing pipeline on ``self.pop`` and store the result in ``pop_processed``."""
         if hasattr(self, '_is_processed') and self._is_processed:
             self.logger.info("Data has already been preprocessed. Skipping redundant processing.")
             return
@@ -288,9 +288,7 @@ class RDMatcher:
 
 
     def process_features(self):
-        """
-        Public method to preprocess features if not already done.
-        """
+        """Preprocess features unless that has already been done."""
         self._process_features()
 
     def _build_processed_to_original(self, local_processed, original_to_processed):
@@ -412,10 +410,11 @@ class RDMatcher:
         return matching_data, processed_cols, processed_to_original_map, original_to_processed_map
 
     def fit_propensity_model(self, formula: Optional[str]=None, random_state=404, **kwargs):
-        """Fit logistic propensity scores and store scores, logits and model metadata.
+        """Fit a logistic propensity model and store scores, logits and model metadata.
 
-        formula specifies model terms; None includes all numeric and categorical
-        features as main effects. Additional arguments configure the estimator."""
+        ``formula`` gives the model terms (``+``, ``:``, ``*``); None uses all numeric and
+        categorical features as main effects. Extra keyword arguments go to the estimator.
+        """
 
         self.logger.info("Building preprocessing pipeline for propensity modeling (one-hot encoding enabled).")
         from .processing import build_propensity_preprocessor
@@ -512,38 +511,21 @@ class RDMatcher:
         self.logger.info("Propensity scores calculated and merged as scalar columns. propensity_logit has been added to all_features.")
 
     def get_propensity_feature_map(self):
-        """Return metadata about the last fitted propensity model.
+        """Return metadata about the last fitted propensity model, or ``{}`` if none.
 
-        Returns a dict with keys:
-          - formula: the formula string used (or None)
-          - parsed_terms: list of parsed terms
-          - meta: design-matrix and optimizer metadata, including solver,
-            tolerance, iterations, warnings, and score summary
-          - original_to_processed_psm: mapping used for the propensity modeling view
-          - design_matrix_columns and categorical_reference_levels: the
-            resolved formula matrix and omitted one-hot reference categories
+        Keys: ``formula`` (string or None), ``parsed_terms``, ``meta`` (design matrix and
+        optimizer details: solver, tolerance, iterations, warnings, score summary),
+        ``original_to_processed_psm``, ``design_matrix_columns`` and
+        ``categorical_reference_levels`` (the one-hot categories dropped as reference).
         """
         return getattr(self, '_propensity_feature_map', {})
 
 
     def plot_propensity_coverage(self, compare_matching=False, figsize=(10, 6), save_path=None):
-        """
-        Plot the distribution of propensity scores before and after matching (if compare_matching is True).
+        """Plot propensity logit densities by exposure status.
 
-        Parameters:
-        -----------
-        compare_matching : bool, default=False
-            If True, display a panel comparing the propensity score distributions before and after matching.
-            If False, display only the distribution before matching.
-        figsize : tuple, default=(10, 6)
-            Figure size in inches.
-        save_path : str, optional
-            If provided, save the figure to this path.
-
-        Returns:
-        --------
-        fig, axes : tuple
-            Matplotlib figure and list of axes objects.
+        With ``compare_matching=True`` a second panel shows the matched cohort. ``save_path``
+        also writes the figure to disk. Returns ``(fig, axes)``.
         """
         if not hasattr(self, "propensity_logits") and not hasattr(self, "pop"):
             raise ValueError("Propensity scores not found. Run fit_propensity_model() first.")
@@ -621,9 +603,8 @@ class RDMatcher:
                      execution=None, request: MatchRequest | None = None) -> CandidateGraph:
         """Return the certified candidate graph before allocation.
 
-        ``request=MatchRequest(...)`` uses the request's threshold, ratio,
-        distance metric, matching, and execution settings. Its allocation
-        setting is intentionally irrelevant because no allocation is run.
+        ``request=MatchRequest(...)`` supplies threshold, ratio, distance metric, matching and
+        execution settings. Its ``allocation`` is ignored because no allocation is run.
         """
         if isinstance(threshold, MatchRequest):
             if request is not None:
@@ -707,11 +688,12 @@ class RDMatcher:
               matching: MatchingOptions | None = None,
               execution: ExecutionOptions | None = None,
               request: MatchRequest | None = None) -> pd.DataFrame:
-        """Match cases without replacement and return population records.
+        """Match cases to controls without replacement and return the matched population records.
 
-        Prefer ``ratio`` for controls per case. ``n_neighbors`` remains a
-        compatibility alias. Pass ``request=MatchRequest(...)`` to reuse a
-        complete matching configuration.
+        ``threshold`` is the maximum match distance and ``ratio`` the number of controls per case
+        (``n_neighbors`` is an alias for ``ratio``). ``allocation='optimal'`` solves the full
+        assignment; ``'hybrid'`` uses competitive matching. Pass ``request=MatchRequest(...)``
+        instead of the individual arguments to reuse a complete configuration.
         """
         if isinstance(threshold, MatchRequest):
             if request is not None:
@@ -783,9 +765,7 @@ class RDMatcher:
         gower_sd_weights_mult = matching.gower_sd_weights_mult
         return_unmatched_cases = matching.return_unmatched_cases
         prioritize_coverage = matching.prioritize_coverage
-        n_jobs, parallel_chunk_size = execution.n_jobs, execution.parallel_chunk_size
-        streaming, stream_block_size = execution.streaming, execution.stream_block_size
-        stream_threshold_gb, memory_limit_gb = execution.stream_threshold_gb, execution.memory_limit_gb
+        n_jobs = execution.n_jobs
         solver = execution.solver
         global_optimal, competitive_match, replacement = True, allocation == 'hybrid', False
         k_candidates = None
@@ -881,7 +861,7 @@ class RDMatcher:
                 threshold=threshold, n_neighbors=n_neighbors,
                 precomputed_distances=self._precomputed_distances,
                 ps_eligible_sets=ps_eligible_sets, logger=self.logger,
-                n_jobs=n_jobs)
+                n_jobs=n_jobs, neighbor_search=execution.neighbor_search)
         elif method == 'propensity':
             propensity_col = matching.propensity_col
             matching_features = [propensity_col]
@@ -911,11 +891,7 @@ class RDMatcher:
                 original_categorical_features=[],
                 pca_filter=matching.pca_filter,
                 n_jobs=n_jobs,
-                parallel_chunk_size=parallel_chunk_size,
-                streaming=streaming,
-                stream_block_size=stream_block_size,
-                stream_threshold_gb=stream_threshold_gb,
-                memory_limit_gb=memory_limit_gb,
+                neighbor_search=execution.neighbor_search,
                 logger=self.logger,
             )
         else:
@@ -966,11 +942,7 @@ class RDMatcher:
                 ps_eligible_sets=ps_eligible_sets,
                 pca_filter=matching.pca_filter,
                 n_jobs=n_jobs,
-                parallel_chunk_size=parallel_chunk_size,
-                streaming=streaming,
-                stream_block_size=stream_block_size,
-                stream_threshold_gb=stream_threshold_gb,
-                memory_limit_gb=memory_limit_gb,
+                neighbor_search=execution.neighbor_search,
                 logger=self.logger,
             )
 

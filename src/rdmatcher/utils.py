@@ -37,22 +37,10 @@ default_categories = {
 }
 
 def random_weights(n, seed=404, min_weight=0.01):
-    """
-    Generates n random floats that add up to 1.
+    """Return ``n`` random weights summing to 1, floored at ``min_weight`` and rounded to 2 decimals.
 
-    Arguments
-    ---------
-    n : int
-        Number of random floats to generate.
-    seed : int
-        Random seed for reproducibility.
-    min_weight : float
-        Minimum weight for each element.
-
-    Returns
-    -------
-    list
-        List of n random floats that add up to 1.
+    The rounding residual goes to the first weight that stays above ``min_weight``. Seeds NumPy's
+    global random state with ``seed``.
     """
     np.random.seed(seed)
     weights = np.random.rand(n)
@@ -74,33 +62,17 @@ def random_weights(n, seed=404, min_weight=0.01):
 
 
 def make_cohort_independent(npats, ncases, features, seed=None):
-    """
-    Generates a simulated patient cohort with specified features.
-    Note: Assumes each feature is independent of the others (Naive Bayes assumption). This might not hold in real-world data.
+    """Simulate a cohort of ``npats`` patients, exactly ``ncases`` of them exposed.
 
-    Arguments
-    ---------
-    npats : int
-        Total number of patients to simulate.
-    ncases : int
-        The exact number of cases (exposed) to simulate.
-    features : dict
-        A dictionary defining the features to generate. The format is:
-        {'column_name': ('type', ctrl_params, case_params)}
-        - 'type' can be 'continuous' or 'categorical'.
-        - For 'continuous', params are a list: [distribution, [distribution_parameters]].
-            - 'distribution' can be 'normal', 'uniform', 'negative_binomial', or 'beta'
-            - 'distribution_parameters' are the parameters for the distribution. Ensure to provide
-              them as a list.
-        - For 'categorical', params are a dict: {'category': probability}.
-    seed : int, optional
-        A random seed for reproducibility. Defaults to None.
+    Features are drawn independently of each other, separately for controls and cases.
+    ``features`` maps column name to ``(type, ctrl_params, case_params)``:
 
-    Returns
-    -------
-    pd.DataFrame
-        A DataFrame containing the simulated cohort data, with cases and
-        controls randomly distributed.
+    - ``'continuous'``: params are ``[distribution, [args]]``, where ``distribution`` names a
+      ``numpy.random.Generator`` method (e.g. ``'normal'``, ``'beta'``). Negative draws are set to 0.
+    - ``'categorical'``: params are ``{category: probability}``.
+
+    Returns a DataFrame with ``patient_id``, ``exposure_status`` and the feature columns, with cases
+    shuffled among controls.
     """
     if not all(isinstance(i, int) and i >= 0 for i in [npats, ncases]):
         raise ValueError("npats and ncases must be non-negative integers.")

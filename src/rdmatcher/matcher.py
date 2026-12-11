@@ -12,6 +12,7 @@ from ._general_retrieval import DemandNeighbors
 from ._candidate_retrieval import candidate_masks, candidate_values
 from ._neighbor_backends import IndexedNeighbors
 from ._cosine_neighbors import CosineNeighbors
+from .options import NeighborSearchOptions
 from .mahalanobis import MahalanobisKNN
 from .matching import (
     recover_exact_precomputed_assignment,
@@ -147,38 +148,12 @@ class Matcher:
         else:
             raise ValueError("n_jobs must be None, -1, or an integer >= 1")
 
-        self.parallel_chunk_size = kwargs.get('parallel_chunk_size', None)
-
-        self.streaming = kwargs.get('streaming', 'auto')
-        self.stream_block_size = kwargs.get('stream_block_size', None)
-        self.stream_threshold_gb = float(kwargs.get('stream_threshold_gb', kwargs.get('stream_threshold_gb', 1.0)))
-        self.memory_limit_gb = kwargs.get('memory_limit_gb', None)
-        if self.memory_limit_gb is not None:
-            try:
-                self.memory_limit_gb = float(self.memory_limit_gb)
-            except Exception:
-                raise ValueError("memory_limit_gb must be a number (GB)")
-
-        if self.streaming not in ('auto', 'on', 'off'):
-            raise ValueError("streaming must be one of 'auto', 'on', or 'off'")
-
-        if self.stream_block_size is not None:
-            try:
-                sbs_val = int(self.stream_block_size)
-            except Exception:
-                raise ValueError("stream_block_size must be an integer >= 1")
-            if sbs_val < 1:
-                raise ValueError("stream_block_size must be an integer >= 1")
-            self.stream_block_size = sbs_val
-
-        if self.parallel_chunk_size is not None:
-            try:
-                pcs_val = int(self.parallel_chunk_size)
-            except Exception:
-                raise ValueError("parallel_chunk_size must be an integer >= 1")
-            if pcs_val < 1:
-                raise ValueError("parallel_chunk_size must be an integer >= 1")
-            self.parallel_chunk_size = pcs_val
+        neighbor_search = kwargs.get('neighbor_search')
+        if neighbor_search is None:
+            neighbor_search = NeighborSearchOptions.from_environment()
+        elif not isinstance(neighbor_search, NeighborSearchOptions):
+            raise TypeError('neighbor_search must be a NeighborSearchOptions instance')
+        self.neighbor_search = neighbor_search
 
         base = logger if logger is not None else logging.getLogger('rdmatcher')
         self.logger = base.getChild('matcher')
@@ -243,18 +218,10 @@ class Matcher:
             self.nbrs_model = GowerKNN(
                 weights=weights_vector,
                 cat_features=gower_cat_features,
-                n_jobs=self.n_jobs,
-                parallel_chunk_size=self.parallel_chunk_size,
-                streaming=self.streaming,
-                stream_block_size=self.stream_block_size,
-                stream_threshold_gb=self.stream_threshold_gb,
-                memory_limit_gb=self.memory_limit_gb,
+                neighbor_search=self.neighbor_search,
                 logger=self.logger
             )
             self.nbrs_model.fit(self.X_control)
-            cached_components = kwargs.get('gower_feature_components', None)
-            if cached_components is not None:
-                self.nbrs_model.set_feature_component_cache(cached_components)
 
         else:
             self.logger.info(f"{self.distance_metric} Metric: Converting to numeric Numpy array.")
@@ -290,12 +257,13 @@ class Matcher:
                     neighbor_backend=self.mahalanobis_neighbor_backend,
                     algorithm=self.mahalanobis_algorithm,
                     n_jobs=self.n_jobs,
+                    neighbor_search=self.neighbor_search,
                 )
                 self.nbrs_model.fit(
                     self.X_control, cov_source='pooled', pooled_X=self.X_combined,
                     _exact_index=self.mahalanobis_algorithm == 'auto')
             elif self.distance_metric in ('euclidean', 'cosine') and kwargs.get('algorithm', 'auto') == 'auto':
-                self.nbrs_model = IndexedNeighbors(self.X_control, self.distance_metric)
+                self.nbrs_model = IndexedNeighbors(self.X_control, self.distance_metric, self.neighbor_search)
             elif self.distance_metric == 'cosine' and kwargs.get('algorithm') == 'brute':
                 self.nbrs_model = CosineNeighbors(n_jobs=self.n_jobs).fit(self.X_control)
             else:
@@ -418,7 +386,7 @@ class Matcher:
             )
 
         self.candidate_retrieval_stats_['neighbor_backend'] = type(self.nbrs_model).__name__
-        self.candidate_retrieval_stats_['neighbor_algorithm'] = getattr(backend, '_fit_method', None)
+        self.candidate_retrieval_stats_['neighbor_algorithm'] = lazy.provider.stats['neighbor_algorithm']
         if hasattr(self.nbrs_model,'normalization_stats_'):
             self.candidate_retrieval_stats_['normalization']=dict(self.nbrs_model.normalization_stats_)
         if tree is not None:
@@ -426,7 +394,7 @@ class Matcher:
         return candidate_list
 
     def _require_exact_kernel(self, candidates, global_optimal):
-        """Validate certificates for the final candidate graph."""
+        """Classify each case's preservation certificate; raise if global_optimal and any fails."""
         bound=len(candidates)*self.n_neighbors
         complete=self.assignment_diagnostics_['eligible_set_retained']
         kinds=[]
@@ -453,52 +421,45 @@ class Matcher:
               solver=None, return_candidate_graph=False,
               prioritize_coverage=False,
               **kwargs) -> Union[pd.DataFrame, CandidateGraph]:
-        """
-        Perform matching of exposed subjects to control subjects.
+        """Match exposed subjects to controls.
+
         Parameters
         ----------
         k_candidates : int, optional
-            Number of candidate controls to consider per exposed subject. If
-            omitted, defaults to ``n_exposed * n_neighbors`` for this match,
-            where ``n_exposed`` is the number of treated/exposed rows. This
-            makes the candidate-pool default depend on the requested matching
-            ratio and the size of the treated sample.
+            Maximum number of candidate controls retrieved per exposed subject.
+            Defaults to ``n_exposed * n_neighbors``.
         global_optimal : bool, default=True
-            If True, perform global optimal matching phase.
+            Run the global optimal assignment phase.
         competitive_match : bool, default=False
-            If True, perform competitive allocation phase before global optimal.
+            Run greedy competitive allocation before the global phase.
         prioritize_coverage : bool, default=False
-            If True, globally maximize the number of previously unmatched cases
-            receiving at least one eligible control before filling extra slots
-            and minimizing distance. False uses the
-            unmatched-slot objective.
-            This can change retained treated membership and, for ratios above
-            one, trade additional slots for already-covered cases against first
-            matches for other cases. Unless all treated cases are covered, an
-            effect estimate targets the covered treated subset.
+            Maximize the number of cases that receive at least one control before
+            filling further slots and minimizing distance. Otherwise unfilled slots
+            are penalized equally. With ratios above one this can trade extra
+            controls for covered cases against first matches for others, so unless
+            every case is covered, effect estimates target the covered subset.
         replacement : bool, default=False
-            Only False is supported; controls are assigned without replacement.
+            Only False is supported.
         safe_matches : int, optional
-            Number of "safe" matches to require per exposed subject. If None, defaults to n_neighbors.
+            Number of safe matches required per exposed subject. Defaults to
+            ``n_neighbors``.
         competitive_safe_mode : {"virtual", "assign"}, default="virtual"
-            In the competitive phase, ``"virtual"`` uses safe controls as
-            unconstrained capacity for prioritization but leaves them available
-            to the global phase. ``"assign"`` performs immediate safe
-            control assignment.
+            ``"virtual"`` counts safe controls as capacity when prioritizing cases
+            but leaves them to the global phase; ``"assign"`` assigns them immediately.
         fuzzy_threshold : bool, default=False
-            If True, allow fuzzy matching beyond the main threshold.
+            Allow fuzzy matches beyond ``threshold``.
         fuzzy_threshold_limit : float, optional
-            Maximum distance for fuzzy matches. Required if fuzzy_threshold is True.
+            Maximum distance for fuzzy matches. Defaults to ``threshold``.
         solver : {None, "hungarian", "mcf", "scipy_sparse"}, optional
-            Global assignment backend. When omitted, SciPy's sparse
-            minimum-weight full bipartite matching (LAPJVsp) is used.
+            Global assignment backend. Defaults to SciPy's sparse minimum-weight
+            full bipartite matching (LAPJVsp).
         return_candidate_graph : bool, default=False
-            Return the prefiltered case-control distance graph without running
-            competitive or global allocation.
+            Return the candidate graph without running either allocation phase.
+
         Returns
         -------
         pd.DataFrame or CandidateGraph
-            Matched exposed/control rows, or the sparse candidate graph when
+            Matched exposed and control rows, or the candidate graph when
             ``return_candidate_graph=True``.
         """
         self.log_matching_summary = bool(log_matching_summary)
@@ -526,7 +487,8 @@ class Matcher:
             fuzzy_threshold_limit = self.threshold
 
         matching_started = perf_counter()
-        # The competition lemma preserves the exact assignment objective.
+        # Competition pruning (competition lemma) is exact only for the plain optimal
+        # problem: no greedy phase, no fuzzy edges, and safe count equal to the ratio.
         competition = global_optimal and not competitive_match and not fuzzy_threshold and safe_matches == self.n_neighbors
         candidate_list = self._prefilter_candidates(
             k_candidates, safe_matches, fuzzy_threshold, fuzzy_threshold_limit, batch_size,

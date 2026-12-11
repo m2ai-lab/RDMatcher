@@ -227,19 +227,22 @@ and numeric metrics share the demand-loaded prefix interface. The internal cap i
 `min(number_of_controls, number_of_cases * ratio)`. It is computed for each call and
 is not user-configurable.
 
-Retrieval starts with a prefix of up to 16 entries and grows as the restriction
-procedure needs more neighbors. Prefix buffers grow at least geometrically when
-necessary. An extra neighbor is inspected at a retrieval boundary; a boundary tie
-triggers retrieval to the cap for that case. These queries store the full capped prefix
-instead of stopping at the tied boundary.
+Retrieval loads the prefix the restriction procedure asks for and grows it
+geometrically when a case consumes its loaded neighbors.
 
-Indexed backends query prefixes as they expand. The prefix adapter stores capped
-candidate pools for brute-force numeric search, the Mahalanobis `cdist`
-backend and propensity-restricted neighborhoods. Later requests reuse these pools. Gower
-without propensity restriction queries its neighbor backend for each requested prefix;
-that backend selects its indexed or full-scan distance path. Stored pools include
-candidates beyond the retained horizon when reduction stops before the cap. They contain
-capped neighbor lists rather than a full case-by-control distance matrix.
+The exact backends (Euclidean, cosine, Mahalanobis and Gower; see
+[NeighborSearchOptions](#neighborsearchoptions)) return canonical prefixes: controls are
+ordered by their float32 distance, then by control position. Ties at a prefix boundary are
+therefore resolved the same way by every backend, and the retained graph, the assignment and
+the certificate do not depend on which backend ran. These backends grow a prefix eightfold
+per refill.
+
+Other neighbor models (Manhattan, the Mahalanobis `cdist` backend, brute-force cosine and
+propensity-restricted neighborhoods without an exact model) grow prefixes twofold and inspect
+one extra neighbor at the boundary; a tie there triggers retrieval to the cap for that case.
+Their capped candidate pools are stored and reused by later requests. Stored entries can
+extend beyond the retained horizon when reduction stops before the cap; they are capped
+neighbor lists, never a full case-by-control distance matrix.
 
 The implementation checks one of three certificates for each case:
 
@@ -372,13 +375,13 @@ Loose matching/execution keyword arguments are not accepted by these public meth
 For reusable configurations, collect the complete request in `MatchRequest`:
 
 ```python
-from rdmatcher import ExecutionOptions, MatchRequest, MatchingOptions
+from rdmatcher import ExecutionOptions, MatchRequest, MatchingOptions, NeighborSearchOptions
 
 request = MatchRequest(
     threshold=float("inf"),
     ratio=4,
     matching=MatchingOptions(prioritize_coverage=True),
-    execution=ExecutionOptions(n_jobs=1),
+    execution=ExecutionOptions(n_jobs=1, neighbor_search=NeighborSearchOptions()),
 )
 matched = model.match(request)
 graph = model.return_graph(request)
@@ -427,16 +430,45 @@ dataclass validators.
 | `n_jobs` | `1` | Distance/retrieval parallelism; positive integer or `-1` for all CPUs as determined by the backend. |
 | `batch_size` | `10` | Positive neighbor-query batch size used by candidate construction. |
 | `solver` | `"scipy_sparse"` | Global solver: `"scipy_sparse"`, `"hungarian"` or optional `"mcf"`. |
-| `streaming` | `"auto"` | Gower streaming policy: `"auto"`, `"on"`, `"off"`. |
-| `stream_block_size` | `None` | Positive explicit control-block size; `None` leaves backend sizing in effect. |
-| `stream_threshold_gb` | `1.0` | Positive estimated matrix-size threshold for automatic streaming, using the implementation's binary-size calculation. |
-| `memory_limit_gb` | `None` | Positive warning/merge-strategy memory setting; not a process-wide RAM cap. |
-| `parallel_chunk_size` | `None` | Positive explicit query chunk size for supported internal parallel paths. |
+| `neighbor_search` | `NeighborSearchOptions()` | Candidate-retrieval backends (below). Never changes the matched result. |
 
-Streaming and memory options apply to the supporting distance backends; dense global
-assignment still requires its own matrix. `n_jobs` controls internal
-parallel work. Independent matching processes, CPU allocation and numerical- library
-thread limits must be configured separately.
+`n_jobs` sets the number of threads that run neighbor-query batches. Independent matching
+processes, CPU allocation and numerical-library thread limits must be configured separately.
+The keywords `streaming`, `stream_block_size`, `stream_threshold_gb`, `memory_limit_gb` and
+`parallel_chunk_size` are accepted for compatibility with older scripts; they have no effect
+and emit a `DeprecationWarning`.
+
+### NeighborSearchOptions
+
+Selects how ordered candidate prefixes are retrieved. Every backend returns the same canonical
+prefixes (controls ordered by float32 distance, then control position), so these settings
+affect run time only. The defaults suit almost all data.
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `euclidean_backend` | `"auto"` | Euclidean, cosine and Mahalanobis (after whitening) retrieval: `"tree"` (k-d tree), `"scan"` (exact compiled scan) or `"auto"`. `"auto"` measures the share of controls a k-d tree would evaluate per query on a sample, and scans when that share reaches `scan_min_difficulty`. |
+| `scan_min_difficulty` | `0.5` | Tree difficulty (0 to 1) at which `"auto"` switches to the scan. |
+| `scan_depth` | `32` | Prefix entries computed per case and call. Deeper entries are held back and released only when the expansion requests them. |
+| `scan_block_rows` | `256` | Cases computed per call when they are first requested, so a scan reads the controls once per block. |
+| `scan_early_abandon` | `True` | Stop accumulating a scanned distance once it exceeds the current k-th best. Exact. |
+| `gower_backend` | `"auto"` | Gower retrieval: `"scan"` (exact compiled scan; any data, including missing values), `"tree"` (an L1 k-d tree per categorical pattern; needs complete controls and a numeric feature, and scans otherwise) or `"auto"`. `"auto"` uses the tree when the controls are complete, there are categorical features whose patterns are large, and the weighted numeric features are easy for a tree (`gower_scan_min_difficulty`); otherwise it scans. |
+| `gower_scan_min_difficulty` | `0.15` | Tree difficulty of the weighted numeric Gower features at which `"auto"` scans. |
+| `gower_center` | `"auto"` | Float32 resolution of numeric Gower columns. Gower distance is translation invariant. `"auto"` shifts a column by its fitted minimum (in float64, before the float32 cast) only when float32 spacing at its largest magnitude exceeds 2^-16 of its range, for example a column near 1e8 with unit spread. `"always"` shifts every column; `"never"` disables shifting. Ordinary clinical columns never qualify under `"auto"`. |
+
+```python
+from rdmatcher import ExecutionOptions, NeighborSearchOptions
+
+execution = ExecutionOptions(
+    n_jobs=1,
+    neighbor_search=NeighborSearchOptions(euclidean_backend="tree", gower_backend="scan"),
+)
+```
+
+When `neighbor_search` is not given, the defaults apply, overridden field by field by
+environment variables named `RDM_<FIELD>` (for example `RDM_EUCLIDEAN_BACKEND=scan` or
+`RDM_GOWER_BACKEND=tree`). Values are validated as in the constructor. An explicit
+`NeighborSearchOptions` always takes precedence. The lower-level models `GowerKNN` and
+`MahalanobisKNN` accept the same object as `neighbor_search=`.
 
 ## Outputs, balance and inspection
 
@@ -533,7 +565,7 @@ $$
 \end{cases}
 $$
 
-where $r_j$ is the feature range computed on the fitted reference pool. The implementation applies safeguards for zero ranges (zero‑length ranges are set to 1.0 and a numerical floor is enforced for stability).
+where $r_j$ is the feature range computed on the fitted reference pool, ignoring missing values. A zero range is set to 1, so a constant column contributes 0.
 
 Missingness is handled by a per‑pair mask
 
@@ -553,9 +585,9 @@ $$
 Implementation notes and corner cases:
 
 - If the denominator $\sum_j w_j m_j(x_j,y_j)$ is zero (no comparable features for the pair), the implementation explicitly sets $d(x,y)=1.0$ as its fallback distance.
-- Categorical missing values are encoded internally and excluded via the mask $m_j$.
-- Feature weights default to equal weights when none are supplied; internally numeric and categorical weights are stored separately.
-- Computations use float32 for memory efficiency; small numerical tolerances are present when comparing to matching thresholds.
+- Categorical missing values are encoded internally and excluded via the mask $m_j$. A query category that was not seen when fitting is observed and mismatches every control.
+- Feature weights default to equal weights when none are supplied. Weights must be finite and non-negative; a zero weight drops the feature.
+- Distances are accumulated in float32 in one fixed order (numeric features, then categorical), so the scan, the pattern tree and `cdist` return bit-identical values. Numeric columns that sit far from zero relative to their spread are shifted before the float32 cast (`gower_center`).
 - True nominal categorical Gower changes threshold interpretation. With six equally weighted complete features, one categorical mismatch contributes about `1/6 = 0.167` to distance before numeric differences are added. Thresholds that were tuned under integer-coded dtype inference are not comparable to true categorical Gower thresholds.
 
 ### SD-calibrated Gower weights
@@ -643,9 +675,8 @@ distance defined above.
 
 `GowerKNN` computes and retrieves distances independently of assignment,
 score fitting and case/control-role validation. For DataFrame input,
-`cat_features` accepts a list of categorical column names. Reference fitting uses
-a fixed default shuffle seed; returned neighbor indices map to the original reference
-rows, not the internal shuffled storage.
+`cat_features` accepts a list of categorical column names. Returned neighbor positions
+refer to the rows of the fitted reference.
 
 ```python
 from rdmatcher.distance import GowerKNN
@@ -653,15 +684,15 @@ from rdmatcher.distance import GowerKNN
 features = ["age", "bmi", "lab_value", "sex", "site"]
 reference = population.loc[population.treated.eq(0), features]
 queries = population.loc[population.treated.eq(1), features]
-gower = GowerKNN(cat_features=["sex", "site"], n_jobs=1).fit(reference)
+gower = GowerKNN(cat_features=["sex", "site"]).fit(reference)
 distances, positions = gower.kneighbors(queries.iloc[:3], n_neighbors=2)
 pairwise_distances = gower.cdist(queries.iloc[:3])
 assert distances.shape == (3, 2)
 assert pairwise_distances.shape == (3, len(reference))
 ```
 
-`cdist` returns the full query-by-reference distance matrix for the
-supplied batch. Use a small query batch when inspecting distances to limit the size of
+`kneighbors` uses the same exact index as matching (see `gower_backend`). `cdist`
+returns the full query-by-reference distance matrix for the supplied batch. Use a small query batch when inspecting distances to limit the size of
 that matrix. See [distance.py](src/rdmatcher/distance.py) for the implementation.
 
 ## Numeric distances and Mahalanobis matching
@@ -706,10 +737,11 @@ cosine_graph = numeric_matcher.return_graph(
 )
 ```
 
-The numeric backend selects Euclidean/Manhattan indexing automatically. Cosine
-normalizes the fitted controls once and reuses capped candidate pools for later prefix
-requests. Indexing and pool reuse reduce repeated work in the supported paths; the
-worst-case distance-search complexity remains unchanged.
+Euclidean and cosine use the exact backend selected by
+`NeighborSearchOptions.euclidean_backend` (a k-d tree or a compiled scan). Cosine
+normalizes the fitted controls once and is ordered as Euclidean distance between unit
+vectors. Manhattan uses scikit-learn's `NearestNeighbors`. Indexing reduces work on
+favorable data; the worst-case distance-search complexity is unchanged.
 
 ### Mahalanobis distance and covariance choice
 
@@ -725,7 +757,7 @@ Mahalanobis-distance units.
 
 The high-level path estimates a regularized covariance matrix from the pooled
 case/control numeric representation and searches for exact Euclidean neighbors after
-whitening. Categorical covariates require an explicit numeric encoding. Use
+whitening, with the same backend as Euclidean distance. Categorical covariates require an explicit numeric encoding. Use
 `onehot=True` for the public encoding path; different category encodings define
 different distance representations.
 
@@ -761,6 +793,7 @@ assert maha_distances.shape == (3, 2)
 | `neighbor_backend` | `"cdist"` | Full-distance backend; `"sklearn"` searches whitened numeric vectors. The high-level default is the latter. |
 | `algorithm` | `"auto"` | Neighbor-search policy for the sklearn backend. |
 | `n_jobs` | `1` | Neighbor parallelism; `-1` requests all backend-visible CPUs. |
+| `neighbor_search` | `None` | `NeighborSearchOptions` for the exact whitened index (`None`: defaults and `RDM_*` variables). |
 | `fit(..., cov_source=...)` | `"reference"` | Use the fitted reference/control covariance, or `"pooled"` with `pooled_X`. |
 | `fit(..., VI=...)` | `None` | Supply a precision matrix with shape `(features, features)`. |
 
@@ -1057,17 +1090,17 @@ in the full case-control graph.
 ### Distance and retrieval work
 
 An exact fallback that compares all cases to all controls requires `O(T * C * F)`
-arithmetic. Gower has an exact grouped L1-tree acceleration for compatible data and
-query settings. Numeric metrics use exact neighbor indices or full scans according to
-the selected backend. Those accelerations depend on dimensionality, category patterns,
-missingness, requested prefix size and overlap. Their favorable behavior does not
-eliminate the all-pairs worst case.
+arithmetic. The exact backends avoid part of it: a k-d tree on low-dimensional or
+structured data, an L1 tree per categorical pattern for Gower, and early abandonment in
+the compiled scans. How much they save depends on dimensionality, category patterns,
+missingness, requested prefix size and overlap; none removes the all-pairs worst case.
 
 Candidate categorization scans the produced edge lists and is linear in the number of
-entries scanned. Distance retrieval has its own cost. Indexed expansion repeats queries
-as prefixes grow; scan-backed retrieval stores a capped pool and reuses its prefixes.
-Boundary ties trigger full-cap retrieval. The final graph contains the retained edges,
-while retrieval and storage counters also include candidates excluded during reduction.
+entries scanned. Distance retrieval has its own cost. Tree-backed expansion repeats
+queries as prefixes grow. Scans compute `scan_depth` entries per case in blocks of
+`scan_block_rows` cases and hold deeper entries back until they are requested. The final
+graph contains the retained edges, while retrieval and storage counters also include
+candidates excluded during reduction.
 
 ### Assignment work
 
@@ -1078,27 +1111,18 @@ without materializing every absent edge; their memory and runtime depend on the 
 network as well as `E`. Hybrid removes committed assignments from the
 residual demands. The residual solution remains conditional on those commitments.
 
-### Streaming and memory controls
+### Memory
 
-The Gower fallback processes control blocks and maintains top-k candidates without
-holding the full query-by-control distance matrix in streaming mode.
-`streaming="auto"` considers an estimated matrix size, `"on"` requests
-the supported streaming path and `"off"` disables it.
-`stream_block_size=None` leaves backend sizing; set an explicit positive size when you need
-reproducible blocking. A smaller block trades overhead for temporary-memory reduction.
-
-`memory_limit_gb` influences warnings and vectorized-versus-row-wise merge strategy
-in relevant paths. Where no explicit value is supplied, those paths consult
-`RD_MATCHER_MEMORY_LIMIT_GB` and then a 4 GiB fallback. These calculations use powers of 1024
-even though parameter names say `gb`. The setting controls
-distance-kernel warnings and merge strategy, not OS memory allocation or dense
-assignment storage. Stored candidates, fitted indices, data copies and solver buffers
-all contribute to resident memory.
+Candidate retrieval never forms the full case-by-control distance matrix. Its transient
+memory scales with `scan_block_rows × scan_depth` per batch, plus the stored prefixes.
+`GowerKNN.cdist` and the dense `"hungarian"` solver do build full matrices for what they
+are given. Stored candidates, fitted indices, data copies and solver buffers all contribute
+to resident memory.
 
 ### Parallel execution
 
-Gower and precomputed-matrix retrieval parallelize independent query rows with
-threads when `n_jobs > 1`; numeric backends apply their own `n_jobs` policies.
+Neighbor queries run in batches on a pool of `n_jobs` threads; k-d tree and
+scikit-learn backends also receive `n_jobs` for their own parallelism.
 Precomputed matrix retrieval bounds its row-selection pool at 16 workers
 because each worker may allocate a control-row-sized selection buffer.
 Concurrent query chunks allocate separate temporary buffers. For small
@@ -1147,7 +1171,8 @@ inputs. Retain failures and empty neighborhoods when summarizing coverage and ru
 | Cases unexpectedly counted as matched | Count positive case `n_matches`; role attributes and default output include unmatched cases. |
 | Missing controls after suppressing unmatched cases | Keep the default output flag and construct the retained subset explicitly; see the documented filtering limitation. |
 | Balance appears inconsistent with retained cases | Recompute diagnostics on the explicitly retained analysis table; automatic diagnostics run before final optional filtering. |
-| Very large memory usage | Check stored versus retained edges, cap growth with cases × ratio, numeric dimensions, query chunks, concurrency and dense-solver buffers. |
+| Very large memory usage | Check stored versus retained edges, cap growth with cases × ratio, `scan_block_rows`, concurrency and dense-solver buffers. |
+| `DeprecationWarning`: ExecutionOptions ignores ... | A retired keyword (`streaming`, `memory_limit_gb`, ...) was passed. It has no effect; remove it. |
 | Slow retrieval with many ties | Boundary ties trigger full-cap loading; inspect retrieval diagnostics and the number of stored entries. |
 | Prefix consistency error | A backend changed an already loaded prefix. Preserve the failing input/settings for investigation; the current path does not silently fall back to eager retrieval. |
 | Small objective differences between solvers | Compare original-distance objectives and inspect shifts, float32 storage, integer rounding and true ties. Candidate certificates concern graph reduction. |
@@ -1188,7 +1213,11 @@ numerical scales for each application in addition to running the package tests.
 | [RDMatcher.py](src/rdmatcher/RDMatcher.py) | Public orchestration, views, scores, eligibility, outputs. |
 | [options.py](src/rdmatcher/options.py) | Matching and execution dataclasses and validators. |
 | [matcher.py](src/rdmatcher/matcher.py) | Candidate restriction, certificates, competitive and global allocation. |
-| [distance.py](src/rdmatcher/distance.py) | Gower distances, masks, weights, indexing and streaming. |
+| [distance.py](src/rdmatcher/distance.py) | Gower model: feature encoding, ranges, weights, neighbor queries and `cdist`. |
+| [_gower_exact.py](src/rdmatcher/_gower_exact.py) | Exact Gower indexes: scan and per-pattern L1 tree. |
+| [_scan_backend.py](src/rdmatcher/_scan_backend.py) | Compiled distance kernels (Euclidean, cosine, Gower) shared by scans, trees and `cdist`. |
+| [_neighbor_backends.py](src/rdmatcher/_neighbor_backends.py), [_tree_probe.py](src/rdmatcher/_tree_probe.py) | Exact Euclidean-ordered indexes, prefix contracts and the tree-difficulty probe. |
+| [_candidate_retrieval.py](src/rdmatcher/_candidate_retrieval.py), [_general_retrieval.py](src/rdmatcher/_general_retrieval.py) | Demand-loaded prefixes and candidate expansion. |
 | [mahalanobis.py](src/rdmatcher/mahalanobis.py) | Covariance, whitening and lower-level Mahalanobis search. |
 | [_cosine_neighbors.py](src/rdmatcher/_cosine_neighbors.py) | Normalization reuse and cosine search. |
 | [matching.py](src/rdmatcher/matching.py) | Assignment solvers, penalties and balance summaries. |

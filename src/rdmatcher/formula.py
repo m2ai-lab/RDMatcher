@@ -92,11 +92,10 @@ class _FormulaParser:
 
 
 def parse_formula(formula: str) -> List[Tuple[str, ...]]:
-    """
-    Parse a formula string into a list of terms. Each term is a tuple of
-    original feature names. Supports +, :, *, and parentheses.
+    """Parse a formula into a deduplicated list of terms, each a tuple of feature names.
 
-    Examples:
+    Supports ``+``, ``:`` (interaction), ``*`` (main effects plus interaction) and parentheses:
+
       'age + sex' -> [('age',), ('sex',)]
       'age:sex' -> [('age','sex')]
       '(a + b) * c' -> [('a',), ('b',), ('c',), ('a','c'), ('b','c')]

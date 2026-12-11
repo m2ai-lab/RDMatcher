@@ -17,7 +17,7 @@ class RDMatchLogger:
             RDMatchLogger._initialized = True
 
     def _setup_base_logger(self):
-        """Initialize base logging configuration"""
+        """Create the shared formatter and console handler."""
         self.base_formatter = logging.Formatter(
             '%(asctime)s - %(name)s - %(levelname)s - %(message)s'
         )
@@ -31,14 +31,9 @@ class RDMatchLogger:
         log_file: Optional[str] = None,
         console: bool = True
     ) -> logging.Logger:
-        """
-        Get a logger with specified name, level, and output destination.
+        """Return the named logger, replacing its handlers with a console and/or file handler.
 
-        Args:
-            name: Name of the logger
-            level: Logging level
-            log_file: Path to log file. If provided, logs are written here.
-            console: If True, logs are written to notebook/console. Set False to silence output.
+        ``log_file``, if given, also receives the output (its directory is created if needed).
         """
         logger = logging.getLogger(name)
 
@@ -65,7 +60,7 @@ class RDMatchLogger:
         return logger
 
     def set_level(self, logger_name: str, level: str):
-        """Change logging level for a specific logger"""
+        """Set the level of the named logger."""
         logger = logging.getLogger(logger_name)
         level_val = getattr(logging, level.upper())
         logger.setLevel(level_val)

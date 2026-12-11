@@ -244,6 +244,8 @@ def test_one_pool_is_reused_and_closed_per_retrieval_session(monkeypatch, metric
             self.map_calls += 1
             return super().map(*args, **kwargs)
     monkeypatch.setattr(retrieval, 'ThreadPoolExecutor', ObservedPool)
+    # The tree answers in several calls; a scan prefetches all 24 rows in one block.
+    monkeypatch.setenv('RDM_EUCLIDEAN_BACKEND', 'tree')
     if metric == 'precomputed':
         from test_precomputed import model
         from rdmatcher import ExecutionOptions

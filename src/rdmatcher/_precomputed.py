@@ -1,4 +1,4 @@
-"""Validated, borrowed case-by-control costs and per-call ordered prefixes."""
+"""Validated precomputed case-by-control distances and exact ordered prefix queries."""
 import numpy as np
 import pandas as pd
 from scipy.sparse import isspmatrix_csr
@@ -114,7 +114,7 @@ class MatrixPrefixQuery:
         self.map_tasks, self.workers = map_tasks, workers
         self.source = matcher.precomputed_distances
         self.queried = np.zeros(len(self.source.case_positions), dtype=bool)
-        self.stats = dict(prefix_source="precomputed", backend_calls=0,
+        self.stats = dict(prefix_source="precomputed", neighbor_algorithm="precomputed", backend_calls=0,
                           backend_row_queries=0, prefix_expansion_row_queries=0,
                           stored_pool_entries=0, parallel_workers=1)
 
@@ -138,8 +138,8 @@ class MatrixPrefixQuery:
         if self.matcher.ps_eligible_sets is None:
             return costs, controls
 
-        # Eligibility sets are population control positions.  Gather directly
-        # from the matrix axis rather than constructing a million-element mask.
+        # Eligibility sets hold population control positions. Gather those columns
+        # directly instead of building a mask over all controls.
         eligible = np.asarray(self.matcher.ps_eligible_sets[row], dtype=np.intp)
         eligible = eligible[(eligible >= 0) & (eligible < len(controls))]
         if eligible.size == 0:
@@ -172,7 +172,7 @@ class MatrixPrefixQuery:
             self.stats["parallel_workers"], min(self.workers, len(unique) or 1))
         results = [(row, *result) for row, result in zip(
             unique, self.map_tasks(lambda row: self._compute_prefix(row, count), unique))]
-        # The shared LazyNeighbors cache owns all retained prefix arrays.
+        # Prefixes are not retained here; the LazyNeighbors cache owns them.
         selected = {int(row): (costs, controls) for row, costs, controls in results}
         for local, row in enumerate(rows):
             costs, controls = selected[int(row)]

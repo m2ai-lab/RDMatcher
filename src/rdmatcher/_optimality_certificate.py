@@ -1,4 +1,4 @@
-"""Independent exact-rational primal/residual check for precomputed Optimal."""
+"""Exact rational optimality check for assignments on precomputed distances."""
 from fractions import Fraction
 import hashlib
 import math
@@ -8,13 +8,13 @@ _CERTIFICATE_MEMORY_BUDGET_BYTES = 128 * 2**20
 
 def verify_assignment(precomputed, demands, coverage_priority, all_control_indices,
                       matches, threshold):
-    """Certify a feasible assignment by exact residual-cost potentials.
+    """Certify a feasible assignment with exact residual-cost potentials.
 
-    This reconstructs the objective from original supplied edge values, without
-    using solver weights, binary scaling, or solver potentials. A feasible fixed
-    flow is optimal iff its residual graph has no negative-cost cycle. A set of
-    potentials making every residual reduced cost nonnegative certifies that
-    condition. Penalties encode the declared lexicographic priorities exactly.
+    The objective is rebuilt from the supplied edge values only, independent of
+    solver weights, scaling, or solver potentials. A feasible flow is optimal iff
+    its residual graph has no negative-cost cycle, and potentials that make every
+    residual reduced cost nonnegative certify that. Dummy-edge penalties encode
+    the lexicographic priorities exactly.
     """
     n_rows = len(precomputed)
     demands = [int(value) for value in demands]
@@ -63,6 +63,9 @@ def verify_assignment(precomputed, demands, coverage_priority, all_control_indic
     nodes = sink + 1
     slots = sum(demands)
     span = slots * max((value for row in costs for value in row.values()), default=Fraction(0))
+    # span bounds the cost difference between any two assignments, so one more
+    # filled slot outweighs any cost change, and one more covered priority case
+    # outweighs any number of extra slots.
     extra_penalty = span + 1
     coverage_penalty = slots * extra_penalty + span + 1
     residual = []

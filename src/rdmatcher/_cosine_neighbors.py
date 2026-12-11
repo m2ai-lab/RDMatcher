@@ -1,4 +1,4 @@
-"""Cosine neighbor search with fitted-reference normalization reuse."""
+"""Brute-force cosine neighbors with controls normalized once at fit time."""
 import numpy as np
 from sklearn.base import BaseEstimator
 from sklearn.metrics.pairwise import pairwise_kernels

@@ -9,4 +9,4 @@ ensure_seaborn_pandas_compat()
 from .RDMatcher import RDMatcher
 from .candidate_graph import CandidateGraph
 
-from .options import MatchRequest, MatchingOptions, ExecutionOptions
+from .options import MatchRequest, MatchingOptions, ExecutionOptions, NeighborSearchOptions

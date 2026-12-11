@@ -26,7 +26,7 @@ class DemandNeighbors(LazyNeighbors):
         self.stats['mode'] = 'demand'
 
     def close(self):
-        """Release the one worker pool owned by this retrieval session."""
+        """Shut down the worker pool, if one was started."""
         if self.executor is not None:
             self.executor.shutdown(wait=True)
 

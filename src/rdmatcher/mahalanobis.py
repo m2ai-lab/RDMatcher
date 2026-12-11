@@ -7,18 +7,16 @@ from sklearn.neighbors import NearestNeighbors
 from sklearn.utils.validation import check_is_fitted
 from typing import Optional
 
-from ._neighbor_backends import IndexedNeighbors
+from ._neighbor_backends import IndexedNeighbors, PrefixContract
 
 
 class MahalanobisKNN(BaseEstimator):
-    """Lightweight, numeric-only Mahalanobis distance estimator.
+    """Mahalanobis distance on numeric data, computed as Euclidean distance after whitening.
 
-    API: fit(X), cdist(queries, Y_ref=None, batch_size=256), kneighbors(queries, n_neighbors)
-
-    Notes:
-    - Expects numeric-only inputs. DataFrame inputs with non-numeric dtypes will raise.
-    - Uses a whitened-Euclidean internally for speed and stability where possible.
-    - Regularizes covariance adaptively if it is singular or near-singular.
+    DataFrames with non-numeric columns are rejected. Rows with missing values are dropped at
+    fit; as queries they get NaN distances and -1 neighbors. The covariance is regularized, more
+    strongly if it is singular. ``neighbor_backend`` selects dense distances (``'cdist'``) or a
+    neighbor index (``'sklearn'``).
     """
 
     def __init__(
@@ -28,8 +26,10 @@ class MahalanobisKNN(BaseEstimator):
         algorithm: str = "auto",
         n_jobs: Optional[int] = 1,
         logger=None,
+        neighbor_search=None,
     ):
-        """Initialize MahalanobisKNN."""
+        """Initialize MahalanobisKNN. ``neighbor_search`` configures the exact Euclidean index."""
+        self.neighbor_search = neighbor_search
         self.regularization = float(regularization)
         if neighbor_backend not in {"cdist", "sklearn"}:
             raise ValueError("neighbor_backend must be one of {'cdist', 'sklearn'}")
@@ -51,14 +51,12 @@ class MahalanobisKNN(BaseEstimator):
 
     def fit(self, X, y=None, *, cov_source: str = "reference", pooled_X=None, VI=None,
             _exact_index=False):
-        """Fit the Mahalanobis estimator.
+        """Fit to the reference controls ``X`` (ndarray or numeric DataFrame).
 
-        Parameters
-        - X: reference data (controls) as ndarray or DataFrame
-        - cov_source: one of {'reference', 'pooled'}; determines whether the covariance
-          is computed from the reference X or from pooled_X (treated+controls). Default 'reference'.
-        - pooled_X: ndarray/DataFrame used when cov_source=='pooled'
-        - VI: optional precomputed precision (inverse covariance) matrix provided by user
+        ``cov_source`` is ``'reference'`` (location and covariance from ``X``) or ``'pooled'``
+        (from ``pooled_X``, e.g. cases and controls together). ``VI`` is an optional precomputed
+        precision (inverse covariance) matrix. ``_exact_index`` with ``neighbor_backend='sklearn'``
+        uses the exact canonical ``IndexedNeighbors`` instead of sklearn's ``NearestNeighbors``.
         """
         if isinstance(X, pd.DataFrame):
             non_numeric = [c for c in X.columns if not pd.api.types.is_numeric_dtype(X[c])]
@@ -155,14 +153,11 @@ class MahalanobisKNN(BaseEstimator):
         self.whitener_ = whitener
 
         self._exact_index = _exact_index and self.neighbor_backend == "sklearn"
-        try:
-            self._X_ref_whitened = self._whiten(X_complete)
-        except Exception:
-            self._X_ref_whitened = (X_complete - self.location_)
+        self._X_ref_whitened = self._whiten(X_complete)
 
         self._nn_model = None
         if self._exact_index:
-            self._nn_model = IndexedNeighbors(self._X_ref_whitened, "euclidean")
+            self._nn_model = IndexedNeighbors(self._X_ref_whitened, "euclidean", self.neighbor_search)
         elif self.neighbor_backend == "sklearn":
             self._nn_model = NearestNeighbors(
                 metric="euclidean",
@@ -179,7 +174,8 @@ class MahalanobisKNN(BaseEstimator):
     def _whiten(self, values):
         centered = values - self.location_
         if getattr(self, '_exact_index', False):
-            # Keep the coordinates identical when prefix requests change batch size.
+            # einsum computes each row the same way whatever the batch size (a BLAS matmul may
+            # not), so the exact index sees identical coordinates across prefix requests.
             return np.einsum('ij,kj->ik', centered, self.whitener_)
         return centered @ self.whitener_.T
 
@@ -208,12 +204,10 @@ class MahalanobisKNN(BaseEstimator):
         return Q_arr, mask_q_complete, Qw_all
 
     def cdist(self, queries, Y_ref=None, batch_size: int = 256, n_jobs: Optional[int] = None):
-        """Compute Mahalanobis distances from queries to reference set.
+        """Float32 distances from ``queries`` to ``Y_ref`` (default: the fitted complete controls).
 
-        Parameters
-        - queries: 2D array-like (n_queries, n_features)
-        - Y_ref: optional reference array; if None uses fitted reference
-        - batch_size: number of queries to process per loop to limit memory
+        Query rows with missing values get NaN. ``batch_size`` queries are processed at a time to
+        bound memory; ``n_jobs`` is accepted and ignored.
         """
         check_is_fitted(self, ["precision_", "whitener_"])
         if n_jobs is None:
@@ -261,7 +255,7 @@ class MahalanobisKNN(BaseEstimator):
         return dists.astype(np.float32)
 
     def kneighbors_subset(self, queries, Y_ref, k=None, return_distance=True, batch_size: int = 256, n_jobs: Optional[int] = None, **kwargs):
-        """Find top-k neighbors within an explicit reference subset."""
+        """Top-k neighbors of each query among the rows of ``Y_ref`` (positions within ``Y_ref``)."""
         if k is None and 'n_neighbors' in kwargs:
             k = kwargs.pop('n_neighbors')
         elif k is None:
@@ -288,6 +282,15 @@ class MahalanobisKNN(BaseEstimator):
         if return_distance:
             return ordered_d.astype(np.float32), ordered_idx.astype(np.int32)
         return ordered_idx.astype(np.int32)
+
+    def prefix_contract(self):
+        """Prefix contract for the shared candidate cache: the exact index's own contract, or
+        caller-widened prefixes from the sklearn or cdist backends."""
+        check_is_fitted(self, ["precision_", "whitener_"])
+        if isinstance(self._nn_model, IndexedNeighbors):
+            return self._nn_model.prefix_contract()
+        method = getattr(self._nn_model, '_fit_method', None) or self.neighbor_backend
+        return PrefixContract(canonical=False, growth=2, n_controls=self.n_samples_fit_, method=method)
 
     def kneighbors(self, queries, n_neighbors=1, batch_size: int = 256, n_jobs: Optional[int] = None):
         check_is_fitted(self, ["precision_", "whitener_"])

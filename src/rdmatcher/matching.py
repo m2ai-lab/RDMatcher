@@ -17,12 +17,11 @@ _EXACT_COST_FLOW_BUDGET_BYTES = 128 * 2**20
 
 
 def compute_weighted_features(df, exposure_status, weight_numeric, patient_id, propensity_col=None, weight_propensity=0.0):
-    """
-    Prepares the feature matrix by handling propensity scores and numeric weights.
-    Returns:
-        df_match: Copy of df with patient_id hidden.
-        X_combined: The weighted numpy array used for distance calculations.
-        covariate_cols: List of columns used (excluding propensity/exposure).
+    """Build the weighted numeric feature matrix used for distance computation.
+
+    Returns ``(df_match, X_combined, cov_cols, feature_names)``: the frame with
+    ``patient_id`` hidden, the weighted array (propensity column first when
+    weighted), the covariate columns, and the column names of ``X_combined``.
     """
     df_match = df.copy()
     df_match = hide_columns(df_match, [patient_id])
@@ -72,9 +71,7 @@ def compute_weighted_features(df, exposure_status, weight_numeric, patient_id, p
 
 
 def extract_exposure_indices(df, exposure_col):
-    """
-    Returns numpy arrays of integer indices (0 to N) for exposed and control groups.
-    """
+    """Return positional indices of exposed (``== 1``) and control rows."""
     if exposure_col not in df.columns:
          raise ValueError(f"Exposure column '{exposure_col}' not found.")
 
@@ -90,7 +87,7 @@ def extract_exposure_indices(df, exposure_col):
 
 
 def _assignment_demands(n_rows, n_neighbors, demands=None):
-    """Validate per-case residual demands; omitted demands preserve fixed ratios."""
+    """Validate per-case residual demands; default is ``n_neighbors`` for every row."""
     if demands is None:
         return np.full(n_rows, int(n_neighbors), dtype=np.int64)
     values = np.asarray(demands)
@@ -163,12 +160,12 @@ def _binary_integer_costs(costs):
 
 
 def _scipy_integer_weights(costs, slots, shift, *, certified_proposal=False):
-    """Use exact binary units with an integer-arithmetic margin for SciPy.
+    """Convert costs to exact binary-scaled integers plus ``shift`` for SciPy.
 
-    A caller committing to independent exact verification may use representable
-    input weights and certify the answer afterward. Other callers retain the
-    conservative bound on intermediate arithmetic. No unverified relaxed solve
-    is exposed through RDMatcher Optimal.
+    Returns ``(None, denominator)`` when the integers are too large. With
+    ``certified_proposal`` the result is verified independently afterwards, so the
+    inputs only need to be exactly representable; otherwise the bound also covers
+    the solver's intermediate arithmetic.
     """
     integers, denominator = _binary_integer_costs(costs)
     largest = max(integers, default=0) + shift
@@ -181,12 +178,12 @@ def _scipy_integer_weights(costs, slots, shift, *, certified_proposal=False):
 
 def _solve_exact_cost_flow(rows, cols, costs, demands, coverage, valid_indices,
                            controls, all_control_indices, diagnostics, reason):
-    """Optimize represented binary costs exactly on a bounded residual graph.
+    """Solve the assignment exactly as a min-cost flow on integer costs.
 
-    Every finite float is an integer divided by a power of two. A common binary
-    denominator therefore preserves *all* supplied costs without quantization.
-    Successive shortest augmenting paths use Python integer costs/potentials.
-    This handles incomplete assignments without floating-point dummy penalties.
+    Every finite float is an integer over a power of two, so a common binary
+    denominator represents all costs without quantization. Successive shortest
+    paths run on Python integers, which also handles incomplete assignments
+    without floating-point dummy penalties.
     """
     from heapq import heappop, heappush
     integer_costs, denominator = _binary_integer_costs(costs)
@@ -496,9 +493,10 @@ def solve_optimal_assignment_scipy_sparse(
     _validated_candidates=False,
     _release_candidate_rows=None,
 ) -> Dict[int, List[int]]:
-    """Assign controls from precomputed candidate distances using sparse assignment.
+    """Assign controls from precomputed candidate distances with SciPy's sparse LAPJVsp.
 
-    Unmatched slots use private dummy columns with slot penalties."""
+    Each slot gets its own dummy column carrying the unmatched-slot penalty.
+    """
     if precomputed is None:
         raise ValueError("SciPy sparse assignment requires precomputed candidate distances.")
 
@@ -556,7 +554,8 @@ def solve_optimal_assignment_scipy_sparse(
             np.concatenate(distances), active_demands, active_coverage,
             valid_indices, unique_candidates, all_control_indices, solver_diagnostics, reason)
 
-    # Precomputed distances preserve the exact-arithmetic and coverage contract.
+    # Precomputed distances never use float dummy penalties: an incomplete assignment goes
+    # to the exact integer flow.
     complete_precomputed = False
     if metric == "precomputed":
         complete_precomputed = _has_complete_assignment(
@@ -670,7 +669,8 @@ def solve_optimal_assignment_mcf(
     coverage_priority=None,
     solver_diagnostics=None,
 ) -> Dict[int, List[int]]:
-
+    # OR-Tools min-cost flow. Precomputed costs use exact binary-scaled integers; other
+    # costs are multiplied by cost_scale and rounded to int64.
     row_demands = _assignment_demands(len(candidate_lists), n_neighbors, demands)
     row_coverage_priority = _coverage_priority_mask(len(candidate_lists), coverage_priority)
 
@@ -865,9 +865,7 @@ def solve_optimal_assignment_mcf(
 
 
 def verbose_matching_results(matched_data, cohort, exposure_status, patient_id):
-    """
-    Logs detailed statistics about the matching process.
-    """
+    """Log summary counts for a matched dataset."""
     logger.info("Matching Summary:")
     logger.info("=" * 80)
 
@@ -949,9 +947,7 @@ def _calculate_smd_categorical(prop_exposed, prop_control, covariate):
 
 
 def summary_stats_table(data, features_numeric, features_categorical, exposure_col, smd_threshold=0.1):
-    """
-    Builds a summary table of matching diagnostics (Means, Stds, SMDs).
-    """
+    """Return a balance table (means, SDs, SMDs) for numeric and categorical features."""
     rows = []
 
     exposed_data = data[data[exposure_col] == 1]
@@ -1006,10 +1002,9 @@ def summary_stats_table(data, features_numeric, features_categorical, exposure_c
 
 
 def matching_diagnostics(matched_data, exposure_status, features_numeric, features_categorical, plot_features: bool = False):
-    """
-    Run balance diagnostics as a summary table inline with logger.
-    """
+    """Log a covariate balance table and optionally plot each feature."""
 
+    summary_table = None
     if features_numeric is None or features_categorical is None:
         logger.warning("Diagnostics enabled but features_numeric and/or features_categorical not provided. Skipping detailed balance diagnostics.")
     else:

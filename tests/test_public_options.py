@@ -64,8 +64,6 @@ def test_removed_arguments_raise(argument):
     (ExecutionOptions, {'batch_size': 0}),
     (ExecutionOptions, {'n_jobs': 0}),
     (ExecutionOptions, {'solver': 'unknown'}),
-    (ExecutionOptions, {'streaming': 'unknown'}),
-    (ExecutionOptions, {'memory_limit_gb': np.nan}),
     (MatchingOptions, {'method': 'unknown'}),
     (MatchingOptions, {'ps_caliper': -1.}),
     (MatchingOptions, {'gower_sd_weights': True, 'gower_weights': {'x': 1.}}),
@@ -97,3 +95,12 @@ def test_graph_and_assignment_share_restriction():
     assignment_model.rare_matching(np.inf, distance_metric='euclidean')
     assignment_diagnostics = assignment_model.assignment_diagnostics_
     assert graph_diagnostics['initial_candidate_graph_sha256'] == assignment_diagnostics['initial_candidate_graph_sha256']
+
+
+def test_retired_execution_options_are_accepted_and_ignored():
+    retired = dict(streaming='off', stream_block_size=7, stream_threshold_gb=2.0,
+                   memory_limit_gb=4.0, parallel_chunk_size=9)
+    with pytest.warns(DeprecationWarning, match='ignores'):
+        options = ExecutionOptions(n_jobs=2, **retired)
+    assert options == ExecutionOptions(n_jobs=2)
+    assert not any(hasattr(options, name) for name in retired)

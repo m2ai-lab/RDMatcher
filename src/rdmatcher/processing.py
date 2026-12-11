@@ -87,39 +87,18 @@ def build_preprocessing_pipeline(
     onehot_scalar: bool = False,
     onehot_drop: Literal['first', 'if_binary', None] = 'first'
 ):
-    """
-    Build a preprocessing pipeline with numeric and categorical transformations:
-      - For numeric features: allow log-transformation and/or binning (with or without scaling).
-      - For categorical features: One-hot encode and then scale (to put on a comparable scale).
+    """Build a ColumnTransformer (pandas output) for numeric and categorical features.
 
-    Parameters
-    ----------
-    features_numeric : list of str
-        List of names for numeric features.
-    features_categorical : list of str
-        List of names for categorical features.
-    onehot : bool, default False
-        Whether to one-hot encode categorical features.
-    onehot_scalar : bool, default False
-        If True, applies one-hot encoding followed by scaling to categorical features.
-    onehot_drop : {'first', 'if_binary', None}, default 'first'
-        Drop policy passed to ``OneHotEncoder``.
-    features_log : list of str, optional
-        Subset of numeric features to be log-transformed with np.log1p.
-    features_bin : list of str, optional
-        Subset of numeric features to be binned.
-    bin_method : str, default "scaler"
-        Options:
-          - "scaler": Use raw numeric features (and apply scaling).
-          - "binned": For features in features_bin, only apply binning (treated as ordinal).
-          - "binned_scaler": For features in features_bin, apply binning then scaling.
-    bin_width : int, default 10
-        Bin width for binning transformation. Applies the same bin width to all features in features_bin.
+    Numeric features:
 
-    Returns
-    -------
-    preprocessor : ColumnTransformer
-        A ColumnTransformer that applies the designated transformations.
+    - ``features_bin`` (subset of numeric) are handled by ``bin_method``: ``'binned'`` bins them
+      into ordinal bins of ``bin_width``, ``'binned_scaler'`` bins then standardizes, ``'scaler'``
+      only standardizes, and None passes them through.
+    - ``features_log`` (not binned) get ``log1p`` followed by standardization.
+    - Remaining numeric features are standardized, or passed through when ``bin_method`` is None.
+
+    Categorical features are one-hot encoded if ``onehot``, one-hot encoded and standardized if
+    only ``onehot_scalar``, and passed through otherwise. ``onehot_drop`` goes to ``OneHotEncoder``.
     """
     features_log = features_log or []
     features_bin = features_bin or []
@@ -183,21 +162,10 @@ def build_preprocessing_pipeline(
 
 
 def apply_preprocessing_pipeline(df_in, preprocessor, patient_id_col, exposure_status):
-    """
-    Fit the preprocessor on DataFrame df, transform it, and return a DataFrame
-    with the transformed data and appropriate column names.
+    """Fit ``preprocessor`` on ``df_in`` and return the transformed features.
 
-    Parameters
-    ----------
-    df_in : pd.DataFrame
-        Original input data.
-    preprocessor : ColumnTransformer
-        A fitted (or unfitted) ColumnTransformer.
-
-    Returns
-    -------
-    df_out : pd.DataFrame
-         DataFrame with transformed features and the new feature names.
+    The preprocessor is always refitted. The result has the patient ID and exposure columns
+    followed by the transformed columns, with a fresh RangeIndex.
     """
 
     preprocessor_fitted = preprocessor.fit(df_in)
@@ -219,12 +187,7 @@ def build_propensity_preprocessor(features_numeric,
                                   bin_width: int = 10,
                                   onehot_scalar: bool = False,
                                   onehot_drop: Literal['first', 'if_binary', None] = 'first'):
-    """
-    Convenience wrapper that builds a preprocessing pipeline configured for
-    propensity model building: always enables one-hot encoding for categoricals
-    (drop-first) while exposing the same feature options as the main pipeline.
-    Returns a ColumnTransformer with output set to pandas.
-    """
+    """``build_preprocessing_pipeline`` with one-hot encoding always on, for the propensity model."""
     return build_preprocessing_pipeline(
         features_numeric=features_numeric,
         features_categorical=features_categorical,
