@@ -199,21 +199,29 @@ class ExecutionOptions:
         _choice('solver', self.solver, {'scipy_sparse', 'hungarian', 'mcf'})
 
 
-# Accepted for compatibility with older scripts; ignored.
+# Keywords accepted for compatibility with older scripts and ignored.
 RETIRED_EXECUTION_OPTIONS = frozenset({
     'streaming', 'stream_block_size', 'stream_threshold_gb', 'memory_limit_gb', 'parallel_chunk_size',
 })
+RETIRED_GOWER_OPTIONS = RETIRED_EXECUTION_OPTIONS | {'n_jobs'}
+RETIRED_GOWER_QUERY_OPTIONS = frozenset({'batch_size', 'n_jobs', 'fast_sort', 'k_pad_mult'})
+
+
+def ignore_retired(owner, retired, accepted):
+    """Warn that the keywords in ``retired`` have no effect; reject any not in ``accepted``."""
+    unknown = sorted(set(retired) - accepted)
+    if unknown:
+        raise TypeError(f"{owner} got an unexpected keyword argument {unknown[0]!r}")
+    if retired:
+        warnings.warn(f"{owner} ignores {', '.join(sorted(retired))}: they have no effect.",
+                      DeprecationWarning, stacklevel=3)
 
 
 def _ignore_retired(init):
     @functools.wraps(init)
     def wrapper(self, *args, **kwargs):
-        retired = sorted(RETIRED_EXECUTION_OPTIONS.intersection(kwargs))
-        if retired:
-            warnings.warn(f"ExecutionOptions ignores {', '.join(retired)}: neighbor search no longer "
-                          "uses them.", DeprecationWarning, stacklevel=2)
-            for name in retired:
-                del kwargs[name]
+        retired = {name: kwargs.pop(name) for name in RETIRED_EXECUTION_OPTIONS.intersection(kwargs)}
+        ignore_retired('ExecutionOptions', retired, RETIRED_EXECUTION_OPTIONS)
         init(self, *args, **kwargs)
     return wrapper
 

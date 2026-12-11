@@ -16,7 +16,8 @@ import pandas as pd
 from sklearn.base import BaseEstimator
 from sklearn.utils.validation import check_is_fitted
 
-from .options import NeighborSearchOptions
+from .options import (NeighborSearchOptions, RETIRED_GOWER_OPTIONS, RETIRED_GOWER_QUERY_OPTIONS,
+                      ignore_retired)
 from ._gower_exact import GowerArrays, build_gower_index
 from ._neighbor_backends import CANONICAL_GROWTH, PrefixContract
 from ._scan_backend import MISSING_CODE
@@ -32,13 +33,16 @@ def _safe_slice(data, indices):
 class GowerKNN(BaseEstimator):
 
     def __init__(self, weights=None, cat_features=None, logger=None,
-                 neighbor_search: Optional[NeighborSearchOptions] = None):
+                 neighbor_search: Optional[NeighborSearchOptions] = None, **retired):
         """GowerKNN estimator using Gower distance for mixed data types.
 
         ``weights`` holds one finite, non-negative weight per feature in column order (default
         1). ``neighbor_search`` selects the retrieval index; by default it is
-        ``NeighborSearchOptions.from_environment()``, resolved at ``fit``.
+        ``NeighborSearchOptions.from_environment()``, resolved at ``fit``. The retired keywords
+        ``n_jobs``, ``streaming``, ``stream_block_size``, ``stream_threshold_gb``,
+        ``memory_limit_gb`` and ``parallel_chunk_size`` are accepted and ignored.
         """
+        ignore_retired('GowerKNN', retired, RETIRED_GOWER_OPTIONS)
         self.neighbor_search = neighbor_search
         self.weights = weights
         self.cat_features = cat_features
@@ -225,9 +229,10 @@ class GowerKNN(BaseEstimator):
             k = 1
         return int(min(k, available))
 
-    def kneighbors(self, query, k=None, return_distance=True, *, n_neighbors=None):
+    def kneighbors(self, query, k=None, return_distance=True, *, n_neighbors=None, **retired):
         """The ``k`` nearest controls of each query row in canonical (cost, control position)
         order: float32 distances and control positions (fitted row order)."""
+        ignore_retired('GowerKNN.kneighbors', retired, RETIRED_GOWER_QUERY_OPTIONS)
         k = self._depth(k if k is not None else n_neighbors, self.n_samples_)
         numeric, categorical = self.arrays_.queries(*self._encode(query))
         dists, ids = self.index_.topm(numeric, categorical, k)
@@ -245,9 +250,10 @@ class GowerKNN(BaseEstimator):
         dists, ids = self.index_.among(numeric, categorical, positions, k)
         return (dists, ids) if return_distance else ids
 
-    def cdist(self, XA, XB=None):
+    def cdist(self, XA, XB=None, **retired):
         """Float32 Gower distances from the rows of ``XA`` to the rows of ``XB`` (default: the
         fitted controls, in fitted order)."""
+        ignore_retired('GowerKNN.cdist', retired, RETIRED_GOWER_QUERY_OPTIONS)
         numeric, categorical = self.arrays_.queries(*self._encode(XA))
         controls = self.arrays_ if XB is None else self.arrays_.with_controls(*self._encode(XB))
         return controls.costs(numeric, categorical)

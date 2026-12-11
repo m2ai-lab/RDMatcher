@@ -104,3 +104,19 @@ def test_retired_execution_options_are_accepted_and_ignored():
         options = ExecutionOptions(n_jobs=2, **retired)
     assert options == ExecutionOptions(n_jobs=2)
     assert not any(hasattr(options, name) for name in retired)
+
+
+def test_retired_gower_keywords_are_accepted_and_ignored():
+    from rdmatcher.distance import GowerKNN
+    frame = pd.DataFrame({'x': [0., 1., 2., 4.], 'g': ['a', 'b', 'a', 'b']})
+    plain = GowerKNN(cat_features=['g']).fit(frame)
+    with pytest.warns(DeprecationWarning, match='ignores'):
+        legacy = GowerKNN(cat_features=['g'], n_jobs=1, streaming='off').fit(frame)
+    with pytest.warns(DeprecationWarning, match='ignores'):
+        costs = legacy.cdist(frame.iloc[:2], frame, batch_size=1, n_jobs=1)
+    with pytest.warns(DeprecationWarning, match='ignores'):
+        neighbors = legacy.kneighbors(frame.iloc[:2], n_neighbors=2, batch_size=8)
+    np.testing.assert_array_equal(costs, plain.cdist(frame.iloc[:2], frame))
+    np.testing.assert_array_equal(neighbors[1], plain.kneighbors(frame.iloc[:2], n_neighbors=2)[1])
+    with pytest.raises(TypeError, match='unexpected keyword'):
+        GowerKNN(not_an_option=1)
