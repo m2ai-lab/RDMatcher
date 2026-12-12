@@ -1351,16 +1351,18 @@ min-cost-flow fallback, so tiny cost differences are not swallowed by large dumm
 penalties. Precomputed MCF also uses exact binary scaling and falls back if its
 integer range is insufficient; the fixed MCF scale applies to feature-computed
 matching. Fallbacks are recorded in `assignment_diagnostics_`, including exact
-objective numerator/denominator where applicable. The fallback has a 128 MiB
-estimated graph-memory budget and raises instead of returning an approximation
-when that budget is exceeded.
+objective numerator/denominator where applicable. The exact fallback has a 128 MiB
+estimated graph-memory budget. Larger problems are solved by SciPy on the float64
+costs as supplied; `assignment_diagnostics_` then reports `cost_arithmetic='float64'`
+and `exact_arithmetic_exceeded_memory_budget=True`.
 
 Every returned precomputed Optimal assignment also passes an independent exact
 residual-network optimality check reconstructed from the certified candidate
-graph. A failed check triggers exact recovery and rechecking; an unverified
-assignment is not returned. Inspect `assignment_diagnostics_['optimality_verified']`
+graph. A failed check triggers exact recovery and rechecking; an assignment that
+fails the check is not returned. Inspect `assignment_diagnostics_['optimality_verified']`
 and `assignment_diagnostics_['optimality_certificate']`. The checker has its own
-128 MiB estimated graph-memory budget. These certificates concern the represented
+128 MiB estimated graph-memory budget; a larger graph is not checked, and
+`optimality_verified` is then `None`. These certificates concern the represented
 supplied costs and the selected eligibility and coverage/slot priorities.
 
 Retrieval and reported edge distances preserve float64 input values. Inputs with

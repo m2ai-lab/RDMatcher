@@ -176,6 +176,59 @@ def _scipy_integer_weights(costs, slots, shift, *, certified_proposal=False):
     return np.asarray([v + shift for v in integers], dtype=np.float64), denominator
 
 
+def _solve_float_sparse(rows, cols, costs, demands, coverage, valid_indices,
+                        controls, all_control_indices, diagnostics, reason):
+    """Solve the dummy-augmented assignment with SciPy on the float64 costs as given.
+
+    Used when exact integer arithmetic does not fit its memory budget. Every slot gets
+    its own dummy column, so every slot is assigned; adding the same positive shift to
+    every weight therefore leaves the optimum unchanged while keeping zero costs as
+    stored edges. The result is optimal for the float64 weights SciPy receives.
+    """
+    rows = np.asarray(rows, dtype=np.int64)
+    cols = np.asarray(cols, dtype=np.int64)
+    costs = np.asarray(costs, dtype=np.float64)
+    demands = np.asarray(demands, dtype=np.int64)
+    coverage = np.asarray(coverage, dtype=bool)
+    n_controls, n_slots = len(controls), int(demands.sum())
+    order = np.argsort(rows, kind='stable')
+    rows, cols, costs = rows[order], cols[order], costs[order]
+    counts = np.bincount(rows, minlength=len(demands))
+    starts = np.r_[0, np.cumsum(counts)]
+    slot_row = np.repeat(np.arange(len(demands)), demands)
+    offsets = np.r_[0, np.cumsum(counts[slot_row] + 1)]
+    if max(int(offsets[-1]), n_controls + n_slots) >= np.iinfo(np.int32).max:
+        raise ValueError('Expanded assignment graph exceeds the SciPy int32 edge-index range')
+    extra_penalty, coverage_penalty = _assignment_penalty_levels(
+        n_slots, float(np.abs(costs).max(initial=0.0)), prioritize_coverage=bool(coverage.any()))
+    first_slot = np.r_[0, np.cumsum(demands)[:-1]]
+    indices = np.empty(int(offsets[-1]), dtype=np.int32)
+    weights = np.empty(len(indices), dtype=np.float64)
+    for slot, row in enumerate(slot_row):
+        begin, end = int(offsets[slot]), int(offsets[slot + 1]) - 1
+        indices[begin:end] = cols[starts[row]:starts[row + 1]]
+        weights[begin:end] = costs[starts[row]:starts[row + 1]]
+        indices[end] = n_controls + slot
+        weights[end] = coverage_penalty if coverage[row] and slot == first_slot[row] else extra_penalty
+    positive = costs[costs > 0]
+    shift = float(positive.min()) if positive.size else 1.0
+    weights += shift
+    graph = csr_matrix((weights, indices, offsets.astype(np.int32)), shape=(n_slots, n_controls + n_slots))
+    slot_rows, selected_cols = min_weight_full_bipartite_matching(graph)
+    matches = {}
+    for slot, col in zip(slot_rows.tolist(), selected_cols.tolist()):
+        if col < n_controls:
+            matches.setdefault(int(valid_indices[slot_row[slot]]), []).append(
+                int(all_control_indices[controls[col]]))
+    if diagnostics is not None:
+        diagnostics.update(requested_solver=diagnostics.get('solver'), solver='scipy_sparse',
+                           solver_fallback_reason=reason, cost_arithmetic='float64',
+                           exact_arithmetic_exceeded_memory_budget=True, float_weight_shift=shift,
+                           unmatched_slot_penalty=extra_penalty, coverage_penalty=coverage_penalty,
+                           mcf_cost_scale=None)
+    return matches
+
+
 def _solve_exact_cost_flow(rows, cols, costs, demands, coverage, valid_indices,
                            controls, all_control_indices, diagnostics, reason):
     """Solve the assignment exactly as a min-cost flow on integer costs.
@@ -183,20 +236,28 @@ def _solve_exact_cost_flow(rows, cols, costs, demands, coverage, valid_indices,
     Every finite float is an integer over a power of two, so a common binary
     denominator represents all costs without quantization. Successive shortest
     paths run on Python integers, which also handles incomplete assignments
-    without floating-point dummy penalties.
+    without floating-point dummy penalties. A graph too large for this flow's memory
+    budget is solved by SciPy on the float64 costs instead (`_solve_float_sparse`).
     """
     from heapq import heappop, heappush
+    n_rows, n_controls = len(demands), len(controls)
+    nodes = n_rows + n_controls + 2
+
+    def over_budget(penalty_bytes):
+        return ((len(costs) + 3*n_rows + n_controls) * 2 * (160 + penalty_bytes)
+                + nodes*128) > _EXACT_COST_FLOW_BUDGET_BYTES
+
+    if over_budget(0):
+        return _solve_float_sparse(rows, cols, costs, demands, coverage, valid_indices,
+                                   controls, all_control_indices, diagnostics, reason)
     integer_costs, denominator = _binary_integer_costs(costs)
     slots = int(sum(demands))
     span = slots * max(integer_costs, default=0)
     extra_penalty = span + 1
     coverage_penalty = slots * extra_penalty + span + 1
-    n_rows, n_controls = len(demands), len(controls)
-    nodes = n_rows + n_controls + 2
-    estimated_bytes = ((len(costs) + 3*n_rows + n_controls) * 2
-                       * (160 + (coverage_penalty.bit_length() + 7)//8) + nodes*128)
-    if estimated_bytes > _EXACT_COST_FLOW_BUDGET_BYTES:
-        raise ValueError("Exact-cost fallback graph exceeds its memory budget; no approximate assignment was returned")
+    if over_budget((coverage_penalty.bit_length() + 7)//8):
+        return _solve_float_sparse(rows, cols, costs, demands, coverage, valid_indices,
+                                   controls, all_control_indices, diagnostics, reason)
     source, sink = 0, nodes - 1
     graph = [[] for _ in range(nodes)]
 
@@ -545,9 +606,6 @@ def solve_optimal_assignment_scipy_sparse(
     slot_to_case = np.repeat(np.arange(len(valid_indices)), active_demands)
 
     def exact_flow(reason):
-        edge_count = int(counts.sum())
-        if edge_count * 320 > _EXACT_COST_FLOW_BUDGET_BYTES:
-            raise ValueError("Exact-cost fallback graph exceeds its memory budget; no approximate assignment was returned")
         columns, distances = zip(*(eligible_row(row) for row in valid_indices))
         return _solve_exact_cost_flow(
             np.repeat(np.arange(len(counts)), counts), np.concatenate(columns),

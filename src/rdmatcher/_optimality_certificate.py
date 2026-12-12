@@ -23,7 +23,8 @@ def verify_assignment(precomputed, demands, coverage_priority, all_control_indic
         raise ValueError('Certificate demands and priorities must match candidate rows')
     edge_count = sum(len(row['candidate_positions']) for row in precomputed)
     if n_rows*256 + edge_count*512 > _CERTIFICATE_MEMORY_BUDGET_BYTES:
-        raise ValueError('Exact optimality certificate exceeds its memory budget; no assignment was returned')
+        # Too large to check exactly within budget: report it as not checked.
+        return {'verified': None, 'reason': 'exceeds_memory_budget', 'edges': edge_count}
     costs = []
     for candidates in precomputed:
         if len(candidates['candidate_positions']) != len(candidates['candidate_distances']):

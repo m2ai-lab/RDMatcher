@@ -442,13 +442,45 @@ def test_against_enumerated_full_eligible_objective(solver, ratio, coverage):
             assert actual == expected
 
 
-def test_exact_fallback_fails_closed_when_memory_budget_is_exceeded(monkeypatch):
+def test_exact_fallback_over_memory_budget_solves_in_float64(monkeypatch):
     import rdmatcher.matching as matching
     monkeypatch.setattr(matching, '_EXACT_COST_FLOW_BUDGET_BYTES', 1)
     rdm = model(np.array([[2e-20],[1e-20]]))
-    with pytest.raises(ValueError, match='no approximate assignment'):
-        rdm.rare_matching(np.inf)
-    assert rdm.matched_data is None
+    rdm.rare_matching(np.inf)
+    diag = rdm.assignment_diagnostics_
+    assert diag['cost_arithmetic'] == 'float64'
+    assert diag['exact_arithmetic_exceeded_memory_budget']
+    assert diag['matched_control_count'] == 1
+    assert rdm.matched_data is not None
+
+
+@pytest.mark.parametrize('solver', ['scipy_sparse', 'hungarian'])
+@pytest.mark.parametrize('coverage', [False, True])
+@pytest.mark.parametrize('ratio', [1, 2])
+def test_float64_fallback_matches_exact_solution(monkeypatch, solver, coverage, ratio):
+    import rdmatcher.matching as matching
+    for seed in range(6):
+        rng = np.random.default_rng(seed)
+        # Dyadic costs with zeros and gaps: the float64 solve is exact on them, so both
+        # paths must reach the same lexicographic optimum.
+        costs = rng.integers(0, 64, size=(5, 7)).astype(float) / 64
+        costs[rng.random(costs.shape) < .3] = np.inf
+
+        def solve(budget):
+            monkeypatch.setattr(matching, '_EXACT_COST_FLOW_BUDGET_BYTES', budget)
+            rdm = model(costs)
+            out = rdm.rare_matching(np.inf, ratio, matching=MatchingOptions(prioritize_coverage=coverage),
+                                    execution=ExecutionOptions(solver=solver))
+            diag = rdm.assignment_diagnostics_
+            covered = int(((out.treated == 1) & (out.n_matches > 0)).sum())
+            return (covered if coverage else 0, diag['matched_control_count'],
+                    round(diag['total_matching_distance'], 12)), diag
+
+        exact, exact_diag = solve(128 * 2**20)
+        floated, float_diag = solve(1)
+        assert floated == exact
+        if exact_diag.get('solver_fallback_reason'):
+            assert float_diag['cost_arithmetic'] == 'float64'
 
 
 @pytest.mark.parametrize('solver', ['scipy_sparse', 'hungarian'])
@@ -563,13 +595,15 @@ def test_large_logical_demand_does_not_expand_impossible_slots():
     assert rdm.assignment_diagnostics_['optimality_verified']
 
 
-def test_certificate_memory_failure_returns_no_approximation(monkeypatch):
+def test_certificate_over_memory_budget_is_reported_unchecked(monkeypatch):
     import rdmatcher._optimality_certificate as certificate
     monkeypatch.setattr(certificate, '_CERTIFICATE_MEMORY_BUDGET_BYTES', 1)
     rdm = model(np.zeros((2,2)))
-    with pytest.raises(ValueError, match='no assignment was returned'):
-        rdm.rare_matching(np.inf)
-    assert rdm.matched_data is None
+    rdm.rare_matching(np.inf)
+    diag = rdm.assignment_diagnostics_
+    assert diag['optimality_verified'] is None
+    assert diag['optimality_certificate']['reason'] == 'exceeds_memory_budget'
+    assert diag['matched_control_count'] == 2
 
 
 @pytest.mark.parametrize('solver', ['scipy_sparse', 'hungarian'])

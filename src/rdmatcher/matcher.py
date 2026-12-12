@@ -701,15 +701,16 @@ class Matcher:
                             candidate_distances=np.concatenate((candidates['safe_distances'], candidates['competitive_distances']))))
                     certificate = verify_assignment(certified_edges, residual_demands,
                         coverage_priority, self.control_indices, new_matches, self.threshold)
-                    if not certificate['verified']:
+                    if certificate['verified'] is False:
                         new_matches = recover_exact_precomputed_assignment(certified_edges,
                             residual_demands, coverage_priority, self.control_indices,
                             self.assignment_diagnostics_)
                         certificate = verify_assignment(certified_edges, residual_demands,
                             coverage_priority, self.control_indices, new_matches, self.threshold)
-                    if not certificate['verified']:
+                    if certificate['verified'] is False:
                         raise RuntimeError('Exact optimality verification failed; no assignment was returned')
-                    self.assignment_diagnostics_['optimality_verified'] = True
+                    # None: the graph exceeded the checker's memory budget and was not checked.
+                    self.assignment_diagnostics_['optimality_verified'] = certificate['verified']
                     self.assignment_diagnostics_['optimality_certificate'] = certificate
                     self.assignment_diagnostics_['optimality_verification_sec'] = perf_counter() - certificate_started
 
