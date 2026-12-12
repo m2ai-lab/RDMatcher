@@ -18,7 +18,7 @@ from sklearn.utils.validation import check_is_fitted
 
 from .options import (NeighborSearchOptions, RETIRED_GOWER_OPTIONS, RETIRED_GOWER_QUERY_OPTIONS,
                       ignore_retired)
-from ._gower_exact import GowerArrays, build_gower_index
+from ._gower_exact import GowerArrays, build_gower_index, distinct_positions
 from ._neighbor_backends import CANONICAL_GROWTH, PrefixContract
 from ._scan_backend import MISSING_CODE
 
@@ -245,7 +245,8 @@ class GowerKNN(BaseEstimator):
         positions = np.asarray(subset_positions, dtype=np.int32)
         if positions.ndim != 1 or positions.size == 0:
             raise ValueError("subset_positions must contain at least one control position.")
-        k = self._depth(k if k is not None else n_neighbors, len(np.unique(positions)))
+        positions = distinct_positions(positions)
+        k = self._depth(k if k is not None else n_neighbors, len(positions))
         numeric, categorical = self.arrays_.queries(*self._encode(query))
         dists, ids = self.index_.among(numeric, categorical, positions, k)
         return (dists, ids) if return_distance else ids

@@ -127,6 +127,15 @@ class GowerArrays:
         return gower_costs(numeric, categorical, *self.kernel_inputs(), self.masked(numeric, categorical))
 
 
+def distinct_positions(positions):
+    """Sorted distinct control positions. Eligible sets usually arrive sorted and distinct
+    already; one linear check avoids sorting them again for every query."""
+    positions = np.asarray(positions, dtype=np.int32)
+    if positions.size > 1 and not np.all(positions[1:] > positions[:-1]):
+        positions = np.unique(positions)
+    return positions
+
+
 class _GowerIndex:
     """Shared scan, subset ranking and reservoir settings of the exact Gower indexes."""
 
@@ -155,7 +164,7 @@ class _GowerIndex:
 
     def among(self, numeric, categorical, positions, k):
         """Canonical top-k of each row among the control ``positions``."""
-        positions = np.unique(np.asarray(positions, dtype=np.int32))
+        positions = distinct_positions(positions)
         pointer = np.arange(len(numeric) + 1, dtype=np.int64) * len(positions)
         self.stats['rows'] += len(numeric)
         return self.rank(numeric, categorical, pointer, np.tile(positions, len(numeric)), k)
