@@ -17,6 +17,9 @@ from .options import NeighborSearchOptions
 # Factor by which the shared cache deepens a row served by an exact canonical index. Canonical
 # prefixes need no tie widening, so a deep step costs one request.
 CANONICAL_GROWTH = 8
+# Eligible prefixes are filtered from a row's unfiltered prefix while it stays shorter than
+# this fraction of the row's eligible set; beyond it the eligible set is scanned instead.
+ELIGIBLE_SCAN_FRACTION = 0.5
 
 
 @dataclass(frozen=True)
@@ -336,8 +339,11 @@ class PrefixQuery:
         self.scan = (
             getattr(backend, '_fit_method', None) == 'brute'
             or getattr(self.model, 'neighbor_backend', None) == 'cdist'
-            or getattr(matcher, 'ps_eligible_sets', None) is not None
         )
+        # Per-case eligibility (the propensity caliper): an indexed backend filters each row's
+        # own prefix; a scanning backend scans the eligible set itself.
+        self.eligible = getattr(matcher, 'ps_eligible_sets', None)
+        self.scan_eligible = self.eligible is not None and self.scan
         self.cap = cap
         # Query a plain NearestNeighbors model's fitted tree directly. Subclasses that
         # transform their inputs keep their own kneighbors.
@@ -366,10 +372,14 @@ class PrefixQuery:
             reused_prefix_rows=0, stored_pool_entries=0,
             prefix_source='stored_cap' if self.scan else 'native_prefix',
             tree_difficulty=contract.difficulty,
-            # PS-hybrid rows are answered from each case's eligible subset, not by the model's index.
-            neighbor_algorithm=('eligible_subset' if getattr(matcher, 'ps_eligible_sets', None) is not None
+            neighbor_algorithm=('eligible_subset' if self.scan_eligible else
+                                f'{contract.method}+eligible_filter' if self.eligible is not None
                                 else contract.method),
         )
+        if self.eligible is not None:
+            self.filter_depth = np.zeros(len(self.queries), dtype=np.int64)
+            self.stats.update(eligible_filtered_rows=0, eligible_scanned_rows=0,
+                              eligible_unfiltered_entries=0)
         parameters = inspect.signature(self.model.kneighbors).parameters
         self.options = {}
         if 'batch_size' in parameters:
@@ -378,6 +388,8 @@ class PrefixQuery:
             self.options['n_jobs'] = matcher.n_jobs
 
     def query(self, rows, count):
+        if self.eligible is not None and not self.scan_eligible:
+            return self._eligible_query(np.asarray(rows), int(count))
         if not self.scan:
             return self._native_query(rows, count)
         if self.cap is None:
@@ -387,38 +399,104 @@ class PrefixQuery:
         return self._native_query(rows, self.cap)
 
     def _native_query(self, rows, count):
-        owner = self.matcher
-        if getattr(owner, 'ps_eligible_sets', None) is not None:
-            distances = np.full((len(rows), count), np.inf, dtype=np.float32)
-            indices = np.full((len(rows), count), -1, dtype=np.int32)
-            for local, row in enumerate(rows):
-                eligible = owner.ps_eligible_sets[row]
-                k = min(count, len(eligible))
-                if not k:
-                    continue
-                self.stats['backend_calls'] += 1
-                self.stats['backend_row_queries'] += 1
-                self.stats['backend_fetched_entries'] += k
-                query = (
-                    owner.X_exposed.iloc[row:row + 1]
-                    if hasattr(owner.X_exposed, 'iloc') else owner.X_exposed[row:row + 1]
-                )
-                if hasattr(self.model, 'kneighbors_subset_positions'):
-                    d, ids = self.model.kneighbors_subset_positions(query, eligible, k=k)
-                else:
-                    reference = (
-                        owner.X_control.iloc[eligible]
-                        if hasattr(owner.X_control, 'iloc') else owner.X_control[eligible]
-                    )
-                    d, local_ids = self.model.kneighbors_subset(query, reference, k=k, **self.options)
-                    ids = eligible[local_ids]
-                k = d.shape[1]
-                distances[local, :k] = d[0]
-                indices[local, :k] = ids[0]
-            return (distances, indices)
+        if self.scan_eligible:
+            return self._subset_query(rows, count)
         if self._reservoir is not None and count < self.contract.n_controls:
             return self._reservoir_query(np.asarray(rows), int(count))
         return self._fetch(rows, count)
+
+    def _eligible_query(self, rows, count):
+        """Each row's first ``count`` eligible controls in its own neighbor order.
+
+        A row's eligible prefix is its unfiltered prefix with ineligible controls removed, so it
+        is read from an unfiltered prefix deep enough to hold ``count`` eligible controls (or all
+        of them). A canonical prefix is exact as cut; otherwise the unfiltered prefix must end
+        at a strictly larger cost, so that no eligible control tied with the last one is beyond
+        it. A row whose unfiltered prefix would exceed ``ELIGIBLE_SCAN_FRACTION`` of its
+        eligible set is answered by scanning the eligible set instead.
+        """
+        distances = np.full((len(rows), count), np.inf, dtype=np.float32)
+        indices = np.full((len(rows), count), -1, dtype=np.int32)
+        sizes = self.eligible.sizes[rows]
+        wanted = np.minimum(count, sizes)
+        n = self.contract.n_controls
+        canonical = self.contract.canonical
+        depths = np.minimum(n, np.maximum(self.filter_depth[rows], 2 * wanted))
+        open_ = np.flatnonzero(wanted > 0)
+        scanned = []
+        while len(open_):
+            still = []
+            for depth in np.unique(depths[open_]):
+                group = open_[depths[open_] == depth]
+                depth = int(depth)
+                costs, ids = self._native_query(rows[group], depth)
+                costs, ids = np.array(costs, dtype=np.float32), np.array(ids, dtype=np.int32)
+                if not canonical:
+                    costs, ids = order_prefix(costs, ids)
+                self.stats['eligible_unfiltered_entries'] += int(costs.size)
+                for position, local in enumerate(group):
+                    row = int(rows[local])
+                    valid = ids[position] >= 0
+                    keep = np.flatnonzero(self._contains(row, ids[position], valid))
+                    need = int(wanted[local])
+                    complete = len(keep) >= need and (
+                        canonical or depth >= n or costs[position, -1] > costs[position, keep[need - 1]])
+                    if complete or len(keep) == sizes[local] or depth >= n:
+                        take = keep[:need]
+                        distances[local, :len(take)] = costs[position, take]
+                        indices[local, :len(take)] = ids[position, take]
+                        self.filter_depth[row] = depth
+                        self.stats['eligible_filtered_rows'] += 1
+                        continue
+                    deeper = min(n, 4 * depth)
+                    if deeper > ELIGIBLE_SCAN_FRACTION * sizes[local]:
+                        scanned.append(local)
+                    else:
+                        depths[local] = deeper
+                        still.append(local)
+            open_ = np.asarray(still, dtype=np.int64)
+        if scanned:
+            scanned = np.asarray(scanned)
+            d, i = self._subset_query(rows[scanned], count)
+            distances[scanned], indices[scanned] = d, i
+            self.stats['eligible_scanned_rows'] += len(scanned)
+        return distances, indices
+
+    def _contains(self, row, ids, valid):
+        found = np.zeros(len(ids), dtype=bool)
+        found[valid] = self.eligible.contains(row, ids[valid])
+        return found
+
+    def _subset_query(self, rows, count):
+        """Scan each row's eligible set for its first ``count`` controls."""
+        owner = self.matcher
+        distances = np.full((len(rows), count), np.inf, dtype=np.float32)
+        indices = np.full((len(rows), count), -1, dtype=np.int32)
+        for local, row in enumerate(rows):
+            eligible = owner.ps_eligible_sets[row]
+            k = min(count, len(eligible))
+            if not k:
+                continue
+            self.stats['backend_calls'] += 1
+            self.stats['backend_row_queries'] += 1
+            self.stats['backend_fetched_entries'] += k
+            query = (
+                owner.X_exposed.iloc[row:row + 1]
+                if hasattr(owner.X_exposed, 'iloc') else owner.X_exposed[row:row + 1]
+            )
+            if hasattr(self.model, 'kneighbors_subset_positions'):
+                d, ids = self.model.kneighbors_subset_positions(query, eligible, k=k)
+            else:
+                reference = (
+                    owner.X_control.iloc[eligible]
+                    if hasattr(owner.X_control, 'iloc') else owner.X_control[eligible]
+                )
+                d, local_ids = self.model.kneighbors_subset(query, reference, k=k, **self.options)
+                ids = eligible[local_ids]
+            k = d.shape[1]
+            distances[local, :k] = d[0]
+            indices[local, :k] = ids[0]
+        return (distances, indices)
 
     def _reservoir_query(self, rows, count):
         """Exactly the requested canonical prefixes, served from the reservoir. A tie group that

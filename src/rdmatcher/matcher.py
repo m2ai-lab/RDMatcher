@@ -7,6 +7,7 @@ from typing import List, Literal, Optional, Any, Dict, Union
 import logging
 from collections import defaultdict
 
+from ._eligibility import eligibility
 from .distance import GowerKNN
 from ._general_retrieval import DemandNeighbors
 from ._candidate_retrieval import candidate_masks, candidate_values
@@ -16,6 +17,7 @@ from .options import NeighborSearchOptions
 from .mahalanobis import MahalanobisKNN
 from .matching import (
     recover_exact_precomputed_assignment,
+    solve_by_components,
     solve_optimal_assignment,
     solve_optimal_assignment_mcf,
     solve_optimal_assignment_scipy_sparse,
@@ -159,7 +161,7 @@ class Matcher:
         self.logger = base.getChild('matcher')
         self.logger.setLevel(logging.NOTSET)
 
-        self.ps_eligible_sets = ps_eligible_sets
+        self.ps_eligible_sets = eligibility(ps_eligible_sets)
         if self.ps_eligible_sets is not None:
             self.logger.info(f"PS-Hybrid mode: {len(self.ps_eligible_sets)} eligible sets provided.")
 
@@ -365,18 +367,18 @@ class Matcher:
         lazy.stats['classification_sec'] = perf_counter() - classification_started
         if self.ps_eligible_sets is not None:
             self.ps_hybrid_diagnostics_=[]
-            for i,eligible in enumerate(self.ps_eligible_sets):
+            for i,size in enumerate(self.ps_eligible_sets.sizes.tolist()):
                 valid=indices[i]>=0
                 values=distances[i][valid]
                 finite=values[np.isfinite(values)]
                 within=int(np.count_nonzero(values<=self.threshold))
                 self.ps_hybrid_diagnostics_.append(dict(treated_position=i,
-                    ps_eligible=len(eligible),retained=len(values),within_threshold=within,
+                    ps_eligible=size,retained=len(values),within_threshold=within,
                     retained_within_threshold=within,
                     min_distance=float(finite.min()) if len(finite) else np.nan,
                     max_retained_distance=float(finite.max()) if len(finite) else np.nan,
-                    truncated_by_k=len(eligible)>len(values),
-                    within_threshold_truncated_by_k=bool(len(eligible)>len(values) and within>0),
+                    truncated_by_k=size>len(values),
+                    within_threshold_truncated_by_k=bool(size>len(values) and within>0),
                     retrieval_scope='loaded_prefix'))
         warning_limit_count = sum(1 for c in candidate_list if len(c['safe_positions']) < safe_matches)
         if warning_limit_count > 0:
@@ -499,7 +501,7 @@ class Matcher:
         for i, candidates in enumerate(candidate_list):
             retrieved_positions = candidates["neighbor_indices"]
             retrieved_distances = candidates["neighbor_distances"]
-            eligible_size = (len(self.ps_eligible_sets[i]) if self.ps_eligible_sets is not None
+            eligible_size = (self.ps_eligible_sets.size(i) if self.ps_eligible_sets is not None
                              else len(self.control_indices))
             retained = len(candidates["safe_positions"]) + len(candidates["competitive_positions"])
             horizon = candidates["candidate_horizon"]
@@ -566,6 +568,7 @@ class Matcher:
 
         match_dict = {}
         used_controls = set()
+        self.match_distances_ = {}
 
         if competitive_match:
             self.logger.info("Running Competitive Allocation Phase...")
@@ -624,67 +627,40 @@ class Matcher:
             if exposed_to_solve_indices:
                 self.logger.info(f"Running Global Optimal Phase for {len(exposed_to_solve_indices)} subjects...")
 
-                if isinstance(self.X_exposed, pd.DataFrame):
-                    subset_X_exposed = self.X_exposed.iloc[exposed_to_solve_indices]
-                else:
-                    subset_X_exposed = self.X_exposed[exposed_to_solve_indices]
+                def solve(rows, diagnostics):
+                    diagnostics.update(solver=selected_solver)
+                    selected = [exposed_to_solve_indices[row] for row in rows]
+                    arguments = dict(
+                        X_exposed_subset=(self.X_exposed.iloc[selected] if isinstance(self.X_exposed, pd.DataFrame)
+                                          else self.X_exposed[selected]),
+                        X_control=self.X_control,
+                        candidate_lists=[cleaned_candidate_list[row] for row in rows],
+                        threshold=self.threshold,
+                        metric=self.distance_metric,
+                        n_neighbors=self.n_neighbors,
+                        demands=[residual_demands[row] for row in rows],
+                        coverage_priority=[coverage_priority[row] for row in rows],
+                        all_control_indices=self.control_indices,
+                        gower_model=self.nbrs_model if self.distance_metric == "gower" else None,
+                        precomputed=[precomputed_subset[row] for row in rows],
+                        solver_diagnostics=diagnostics,
+                    )
+                    if selected_solver == "mcf":
+                        return solve_optimal_assignment_mcf(
+                            **arguments, cost_scale=kwargs.get("mcf_cost_scale", 1_000_000.0))
+                    certified = self.distance_metric == 'precomputed' and not competitive_match
+                    if selected_solver == "scipy_sparse":
+                        return solve_optimal_assignment_scipy_sparse(
+                            **arguments, _certified_proposal=certified,
+                            _validated_candidates=self.distance_metric != 'precomputed')
+                    return solve_optimal_assignment(**arguments, _certified_proposal=certified)
 
-                if selected_solver == "mcf":
-                    new_matches = solve_optimal_assignment_mcf(
-                        X_exposed_subset=subset_X_exposed,
-                        X_control=self.X_control,
-                        candidate_lists=cleaned_candidate_list,
-                        threshold=self.threshold,
-                        metric=self.distance_metric,
-                        n_neighbors=self.n_neighbors,
-                        demands=residual_demands,
-                        coverage_priority=coverage_priority,
-                        cost_scale=kwargs.get("mcf_cost_scale", 1_000_000.0),
-                        all_control_indices=self.control_indices,
-                        gower_model=self.nbrs_model if self.distance_metric == "gower" else None,
-                        precomputed=precomputed_subset,
-                        solver_diagnostics=self.assignment_diagnostics_,
-                    )
-                elif selected_solver == "scipy_sparse":
-                    def release_candidate_rows():
-                        candidate_list.clear()
-                        cleaned_candidate_list.clear()
-                        precomputed_subset.clear()
-
-                    new_matches = solve_optimal_assignment_scipy_sparse(
-                        X_exposed_subset=subset_X_exposed,
-                        X_control=self.X_control,
-                        candidate_lists=cleaned_candidate_list,
-                        threshold=self.threshold,
-                        metric=self.distance_metric,
-                        n_neighbors=self.n_neighbors,
-                        demands=residual_demands,
-                        coverage_priority=coverage_priority,
-                        all_control_indices=self.control_indices,
-                        gower_model=self.nbrs_model if self.distance_metric == "gower" else None,
-                        precomputed=precomputed_subset,
-                        solver_diagnostics=self.assignment_diagnostics_,
-                        _certified_proposal=self.distance_metric == 'precomputed' and not competitive_match,
-                        _validated_candidates=self.distance_metric != 'precomputed',
-                        _release_candidate_rows=(release_candidate_rows
-                            if self.distance_metric != 'precomputed' and not competitive_match else None),
-                    )
-                else:
-                    new_matches = solve_optimal_assignment(
-                        X_exposed_subset=subset_X_exposed,
-                        X_control=self.X_control,
-                        candidate_lists=cleaned_candidate_list,
-                        threshold=self.threshold,
-                        metric=self.distance_metric,
-                        n_neighbors=self.n_neighbors,
-                        demands=residual_demands,
-                        coverage_priority=coverage_priority,
-                        all_control_indices=self.control_indices,
-                        gower_model=self.nbrs_model if self.distance_metric == "gower" else None,
-                        precomputed=precomputed_subset,
-                        solver_diagnostics=self.assignment_diagnostics_,
-                        _certified_proposal=self.distance_metric == 'precomputed' and not competitive_match,
-                    )
+                new_matches = solve_by_components(
+                    solve,
+                    [(row['candidate_positions'], row['candidate_distances']) for row in precomputed_subset],
+                    residual_demands, self.control_indices, self.threshold, n_jobs=self.n_jobs,
+                    diagnostics=self.assignment_diagnostics_,
+                    validated=self.distance_metric != 'precomputed')
 
                 del cleaned_candidate_list
 
@@ -716,6 +692,15 @@ class Matcher:
 
                 for i_subset, matched_ctrl_ids in new_matches.items():
                     orig_idx = exposed_to_solve_indices[i_subset]
+                    # Distances come from the retained candidates, not the solver's inputs.
+                    row = candidate_list[orig_idx]
+                    cost = {}
+                    for kind in ('competitive', 'safe'):
+                        cost.update(zip(self.control_indices[row[kind + '_positions']].tolist(),
+                                        np.asarray(row[kind + '_distances'], dtype=np.float64).tolist()))
+                    for control in matched_ctrl_ids:
+                        if control in cost:
+                            self.match_distances_[(int(self.exposed_indices[orig_idx]), int(control))] = cost[control]
                     exposed_id = self.exposed_indices[orig_idx]
                     current = match_dict.get(exposed_id, [])
                     needed = self.n_neighbors - len(current)
@@ -726,17 +711,12 @@ class Matcher:
                         used_controls.update(matched_ctrl_ids)
 
         self.assignment_diagnostics_["global_assignment_sec"] = perf_counter() - competitive_finished
-        selected_sparse_costs = self.assignment_diagnostics_.pop('_selected_sparse_costs', None)
-        self.match_distances_ = (
-            {(int(self.exposed_indices[exposed_to_solve_indices[row]]), control): cost
-             for (row, control), cost in selected_sparse_costs.items()}
-            if selected_sparse_costs is not None else {})
         for exp_id, control_ids in match_dict.items():
             rel_idx = int(np.searchsorted(self.exposed_indices, exp_id))
-            if selected_sparse_costs is not None:
-                continue
             cands = candidate_list[rel_idx]
             for control_id in control_ids:
+                if (int(exp_id), int(control_id)) in self.match_distances_:
+                    continue
                 ctrl_pos = int(np.searchsorted(self.control_indices, control_id))
                 hit = np.flatnonzero(cands['neighbor_indices'] == ctrl_pos)
                 if hit.size:

@@ -3,8 +3,13 @@ import pandas as pd
 from scipy.optimize import linear_sum_assignment
 from scipy.spatial.distance import cdist
 from scipy.sparse import coo_matrix, csr_matrix
-from scipy.sparse.csgraph import min_weight_full_bipartite_matching, maximum_bipartite_matching
+from scipy.sparse.csgraph import (connected_components, min_weight_full_bipartite_matching,
+                                  maximum_bipartite_matching)
 from collections import Counter
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from fractions import Fraction
+from functools import partial
+import multiprocessing
 from typing import List, Union, Optional, Dict
 import logging
 from time import perf_counter
@@ -552,7 +557,6 @@ def solve_optimal_assignment_scipy_sparse(
     solver_diagnostics=None,
     _certified_proposal=False,
     _validated_candidates=False,
-    _release_candidate_rows=None,
 ) -> Dict[int, List[int]]:
     """Assign controls from precomputed candidate distances with SciPy's sparse LAPJVsp.
 
@@ -680,13 +684,9 @@ def solve_optimal_assignment_scipy_sparse(
     graph_started = perf_counter()
     graph = csr_matrix((weights, indices, offsets.astype(np.int32)),
                        shape=(n_slots, n_controls + n_slots * use_dummies))
-    if _release_candidate_rows is None:
+    if not _validated_candidates:
         graph.sum_duplicates()
     solver_started = perf_counter()
-    released = _release_candidate_rows is not None and arithmetic == 'unshifted_positive_costs'
-    if released:
-        del row_columns, row_costs, costs, weights, indices
-        _release_candidate_rows()
     slot_rows, selected_cols = min_weight_full_bipartite_matching(graph)
     if solver_diagnostics is not None:
         solver_diagnostics.update(cost_arithmetic=arithmetic,
@@ -703,10 +703,128 @@ def solve_optimal_assignment_scipy_sparse(
         control_position = unique_candidates[selected_col]
         control_id = all_control_indices[control_position]
         matches.setdefault(int(input_row), []).append(int(control_id))
-        if released:
-            solver_diagnostics.setdefault('_selected_sparse_costs', {})[
-                (int(input_row), int(control_id))] = float(graph[slot_row, selected_col])
     return matches
+
+_WORKER_SOLVE = None
+
+
+def _start_worker(solve):
+    global _WORKER_SOLVE
+    _WORKER_SOLVE = solve
+
+
+def _solve_rows(solve, rows):
+    diagnostics = {}
+    return solve(rows, diagnostics), diagnostics
+
+
+def _solve_in_worker(rows):
+    return _solve_rows(_WORKER_SOLVE, rows)
+
+
+def _component_groups(positions):
+    """Group rows whose candidate lists are connected through shared controls."""
+    counts = np.fromiter((len(p) for p in positions), dtype=np.int64, count=len(positions))
+    columns = np.concatenate(positions) if counts.sum() else np.empty(0, dtype=np.int64)
+    controls, column = np.unique(columns, return_inverse=True)
+    nodes = len(positions) + len(controls)
+    graph = csr_matrix((np.ones(len(columns), dtype=np.int8),
+                        (np.repeat(np.arange(len(positions)), counts), len(positions) + column)),
+                       shape=(nodes, nodes))
+    labels = connected_components(graph, directed=True, connection='weak')[1][:len(positions)]
+    order = np.argsort(labels, kind='stable')
+    return np.split(order, np.flatnonzero(np.diff(labels[order])) + 1)
+
+
+def _merge_component_diagnostics(diagnostics, results, shared):
+    """Fold the per-component solver diagnostics into the matcher's diagnostics.
+
+    Timings add up. Exact objectives add up as fractions. Other fields come from the
+    component with the most rows; ``component_solvers`` counts the solver and arithmetic
+    each solved component used, and ``component_fallback_reasons`` any fallbacks.
+    """
+    if not results:
+        return
+    solved = [d for _, d in results]
+    representative = dict(solved[int(np.argmax([len(rows) for rows in shared]))])
+    for key in {key for d in solved for key in d if key.endswith('_sec')}:
+        representative[key] = float(sum(d.get(key, 0.0) for d in solved))
+    if any('exact_distance_numerator' in d for d in solved):
+        total = sum((Fraction(int(d['exact_distance_numerator']), int(d['exact_distance_denominator']))
+                     for d in solved if 'exact_distance_numerator' in d), Fraction(0))
+        representative.update(exact_distance_numerator=str(total.numerator),
+                              exact_distance_denominator=str(total.denominator))
+    representative['component_solvers'] = dict(Counter(
+        f"{d.get('solver', diagnostics.get('solver'))}/{d.get('cost_arithmetic', 'float64')}" for d in solved))
+    reasons = Counter(d['solver_fallback_reason'] for d in solved if d.get('solver_fallback_reason'))
+    representative['component_fallback_reasons'] = dict(reasons)
+    if reasons and not representative.get('solver_fallback_reason'):
+        representative['solver_fallback_reason'] = reasons.most_common(1)[0][0]
+    diagnostics.update(representative)
+
+
+def solve_by_components(solve, candidate_rows, demands, all_control_indices, threshold, *,
+                        n_jobs=1, diagnostics=None, validated=False):
+    """Solve the assignment separately on each connected component of the candidate graph.
+
+    Cases that share no control, directly or through other cases, cannot affect each
+    other's assignment, and the coverage, fill and distance priorities are sums over
+    cases, so the optimum is the union of the components' optima. A component with one
+    case takes its ``demand`` cheapest controls. Larger components are passed to
+    ``solve(rows, diagnostics)``, which returns matches keyed by position in ``rows``;
+    with ``n_jobs > 1`` they are solved in worker processes, largest first.
+    """
+    started = perf_counter()
+    demands = np.asarray(demands, dtype=np.int64)
+    rows = []
+    for row, (positions, costs) in enumerate(candidate_rows):
+        positions, costs = np.asarray(positions), np.asarray(costs)
+        if not validated:
+            keep = np.isfinite(costs) & (costs <= threshold)
+            if not keep.all():
+                positions, costs = positions[keep], costs[keep]
+        if len(positions) and demands[row] > 0:
+            rows.append((row, positions, costs))
+    matches, shared = {}, []
+    for group in _component_groups([positions for _, positions, _ in rows]) if rows else []:
+        if len(group) > 1:
+            shared.append(np.asarray([rows[i][0] for i in group]))
+            continue
+        row, positions, costs = rows[group[0]]
+        order = np.argsort(costs, kind='stable')
+        if not validated:
+            _, first = np.unique(positions[order], return_index=True)
+            order = order[np.sort(first)]
+        matches[int(row)] = [int(c) for c in all_control_indices[positions[order[:demands[row]]]]]
+    singles = len(matches)
+    shared.sort(key=len, reverse=True)
+    workers = min(int(n_jobs), len(shared))
+    if workers > 1:
+        # A forked worker inherits ``solve`` without pickling it.
+        if 'fork' in multiprocessing.get_all_start_methods():
+            executor = ProcessPoolExecutor(workers, mp_context=multiprocessing.get_context('fork'),
+                                           initializer=_start_worker, initargs=(solve,))
+            task = _solve_in_worker
+        else:
+            executor = ThreadPoolExecutor(workers)
+            task = partial(_solve_rows, solve)
+        with executor:
+            results = list(executor.map(task, shared, chunksize=max(1, len(shared) // (8 * workers))))
+    else:
+        results = [_solve_rows(solve, group) for group in shared]
+    for group, (found, _) in zip(shared, results):
+        for local, controls in found.items():
+            matches[int(group[local])] = controls
+    if diagnostics is not None:
+        _merge_component_diagnostics(diagnostics, results, shared)
+        diagnostics.update(
+            assignment_components=len(shared) + singles,
+            solved_components=len(shared),
+            largest_component_rows=int(max((len(group) for group in shared), default=1 if rows else 0)),
+            component_workers=max(workers, 1),
+            component_assignment_sec=perf_counter() - started)
+    return matches
+
 
 def solve_optimal_assignment_mcf(
     X_exposed_subset: Union[np.ndarray, pd.DataFrame],

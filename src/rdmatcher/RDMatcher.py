@@ -7,6 +7,7 @@ from typing import Literal, Optional
 import logging
 import os
 
+from ._eligibility import EligibleRanges
 from .processing import build_preprocessing_pipeline, apply_preprocessing_pipeline
 from .train import propensity_logits_simple
 from .formula import parse_formula
@@ -654,17 +655,15 @@ class RDMatcher:
             f"PS-Hybrid caliper: {ps_caliper} × SD(logit PS) = {ps_caliper} × {caliper_sd:.4f} = {caliper_width:.4f}"
         )
 
-        ps_eligible_sets = []
-        n_empty = 0
-        for i, t_ps in enumerate(ps_treated):
-            eligible = np.where(np.abs(ps_control - t_ps) <= caliper_width)[0]
-            if len(eligible) == 0 and not ps_caliper_strict:
-                eligible = np.where(np.abs(ps_control - t_ps) <= 2 * caliper_width)[0]
-                if len(eligible) > 0:
-                    self.logger.debug(f"Treated {i}: relaxed caliper 2× found {len(eligible)} eligible controls.")
-            if len(eligible) == 0:
-                n_empty += 1
-            ps_eligible_sets.append(eligible)
+        # Control c is eligible for case i when |logit_c - logit_i| <= width; each case's
+        # eligible controls are kept as a range in logit order.
+        ps_eligible_sets = EligibleRanges(ps_control, ps_treated, caliper_width)
+        if not ps_caliper_strict:
+            empty = np.flatnonzero(ps_eligible_sets.sizes == 0)
+            ps_eligible_sets.widen(empty, ps_treated, 2 * caliper_width)
+            for i in empty[ps_eligible_sets.sizes[empty] > 0]:
+                self.logger.debug(f"Treated {i}: relaxed caliper 2× found {ps_eligible_sets.size(i)} eligible controls.")
+        n_empty = int(np.count_nonzero(ps_eligible_sets.sizes == 0))
 
         self.logger.info(
             f"PS-Hybrid eligible sets built: {len(ps_eligible_sets)} treated units, "

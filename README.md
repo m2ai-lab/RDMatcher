@@ -244,13 +244,35 @@ Their capped candidate pools are stored and reused by later requests. Stored ent
 extend beyond the retained horizon when reduction stops before the cap; they are capped
 neighbor lists, never a full case-by-control distance matrix.
 
-The implementation checks one of three certificates for each case:
+Each case must satisfy one of four certificates:
 
 | Certificate | Meaning |
 | --- | --- |
 | `complete_eligible` | The eligible list is retained completely. |
 | `singleton_safe` | At least the requested number of exclusive Safe controls are retained. |
 | `Cr_prefix` | The retained eligible prefix contains at least case-count × ratio entries. |
+| `bounded_competition` | The retained prefix length minus its competition is at least the ratio. The competition sums, over the other cases, the number of retained controls they share with this case, counting at most `ratio` per case. |
+
+Prefixes grow as in the paper's Algorithm 1. Cases wait in a first-in, first-out queue.
+A case taken from the queue stops if it satisfies a certificate. Otherwise it gains
+controls and returns to the end of the queue. A visit appends as many controls as can be
+added before any certificate could hold: each control raises the exclusive count, and the
+length minus the competition, by at most one. Other cases' growth only makes a case harder
+to certify, so the retained graph does not depend on the visiting order or batch size. The competition of every case is kept exact as edges
+are added: a new holder of a control shares one more control with each earlier holder.
+Each case keeps its own table of competitors and each control a contiguous list of holders,
+so an append reads the holders in order and probes the appending case's table; the other
+case's table is updated only when the pair's shared count changes. A case with many
+competitors also keeps a bit-set of the pairs already counted `ratio` times, which an append
+tests before probing its table.
+A case whose next control is not loaded yet is set aside while the other cases continue;
+when only such cases remain, their prefixes are loaded together and they rejoin the queue.
+This changes only the visiting order, so it does not change the retained graph.
+A case whose certificate the new edge breaks is queued again, as is a case that lost an
+exclusive control. When the queue is empty every case is certified.
+The retained graph is therefore the same for every backend and fetch size.
+`bounded_competition` is used for the default exact (Optimal) problem. Hybrid allocation
+uses the first three certificates.
 
 The default cap and stopping rules support these certificates. Candidate construction
 raises an error if a case remains uncertified. The certificates describe preservation of
@@ -263,7 +285,20 @@ mode. Index selection and ties affect resource use. The retrieval diagnostics id
 the backend and work performed for a call.
 
 `assignment_diagnostics_["candidate_retrieval"]` records backend calls, requested/fetched/stored entries, repeated
-prefix queries and tie-related full-cap rows for backends that report these counters.
+prefix queries and tie-related full-cap rows for backends that report these counters. It also records
+the queue work: `case_visits`, `activated_edges`, `certificate_requeues`, `competition_pairs` (case pairs
+sharing a retained control), `competition_pair_probes`, `competition_saturated_skips`,
+`competition_bitset_rows`, `competition_certified_rows` and `loading_rounds` (batched loads of
+cases that reached the end of their prefix).
+
+With a propensity caliper, a case's eligible controls are those whose logit lies within the
+caliper of its own. Controls are sorted by logit once and each case keeps the range of its
+eligible controls, so the eligible sets are never materialized. An indexed backend answers a
+case from its own neighbor prefix with ineligible controls removed, deepening the prefix as
+needed. A case whose unfiltered prefix would exceed half its eligible set is answered by
+scanning the eligible set instead, as is every case on a scanning backend. Both give the
+same eligible prefix. The diagnostics record `eligible_filtered_rows`,
+`eligible_scanned_rows` and `eligible_unfiltered_entries`.
 The underlying implementation is in [_candidate_retrieval.py](src/rdmatcher/_candidate_retrieval.py), [_general_retrieval.py](src/rdmatcher/_general_retrieval.py) and
 [_neighbor_backends.py](src/rdmatcher/_neighbor_backends.py).
 
@@ -350,7 +385,7 @@ fitted transformation and feature map are needed outside the high-level interfac
 | `process_features()` | Populate the preprocessing view; repeated calls skip already completed processing. |
 | `fit_propensity_model(formula=None, random_state=404, **kwargs)` | Fit scores/logits and store aligned columns and model metadata; inspect attributes rather than expecting a returned table. |
 | `get_propensity_feature_map()` | Return the last propensity formula, design columns, categorical references and fit metadata. |
-| `propensity_eligible_sets(...)` | Return per-case arrays of control positions for native propensity-caliper eligibility. |
+| `propensity_eligible_sets(...)` | Return the native propensity-caliper eligibility: a sequence whose item `i` is case `i`'s eligible control positions in increasing order (built on access), with `sizes` and `contains(i, positions)`. |
 | `plot_propensity_coverage(compare_matching=False, figsize=(10, 6), save_path=None)` | Plot fitted logit distributions before/after matching; returns figure and axes. |
 
 ## Complete matching and execution reference
@@ -432,7 +467,9 @@ dataclass validators.
 | `solver` | `"scipy_sparse"` | Global solver: `"scipy_sparse"`, `"hungarian"` or optional `"mcf"`. |
 | `neighbor_search` | `NeighborSearchOptions()` | Candidate-retrieval backends (below). Never changes the matched result. |
 
-`n_jobs` sets the number of threads that run neighbor-query batches. Independent matching
+`n_jobs` sets the number of threads that run neighbor-query batches, and the number of
+worker processes that solve independent components of the retained graph (see Global
+solvers). Independent matching
 processes, CPU allocation and numerical-library thread limits must be configured separately.
 The keywords `streaming`, `stream_block_size`, `stream_threshold_gb`, `memory_limit_gb` and
 `parallel_chunk_size` are accepted for compatibility with older scripts; they have no effect
@@ -1057,7 +1094,15 @@ dense_solver_matches = matcher.match(
 ```
 
 All three global backends use already computed candidate distances in the normal public
-path. Solvers handle residual case demand, control uniqueness and unmatched slots;
+path. The retained graph is split into connected components (cases linked through shared
+controls). Components cannot affect each other's assignment, and the coverage, fill and
+distance priorities are sums over cases, so each component is solved separately with the
+chosen backend and the results are combined. A component with a single case takes its
+cheapest controls directly. With `n_jobs` greater than one, components are solved in
+worker processes, largest first. Diagnostics record `assignment_components`,
+`solved_components`, `largest_component_rows`, `component_workers`,
+`component_assignment_sec`, and `component_solvers` (the backend and arithmetic each
+solved component used); other solver fields describe the largest component. Solvers handle residual case demand, control uniqueness and unmatched slots;
 choosing one does not change the earlier competitive allocation policy. Request the
 optional MCF solver after installing the `mcf` extra; it is not needed
 to import or run the default solver.

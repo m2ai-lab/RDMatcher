@@ -212,49 +212,89 @@ def test_eligibility_exhaustion_stops_refills_and_retains_caliper_ties():
     assert objective(model, False) == full_reference(costs, 2, 1., False)
 
 
-def test_late_shared_edge_reactivates_competition_certificate(monkeypatch):
-    from rdmatcher import _candidate_retrieval as retrieval
-
+def test_late_shared_edge_reactivates_competition_certificate():
     rankings = [[0, 1, 8], [0, 1, 9], [2, 3, 1, 5], [2, 3, 6], [3, 4, 7]]
     costs = np.full((len(rankings), 10), 100., dtype=np.float32)
     for row, order in enumerate(rankings):
         costs[row, order] = np.arange(len(order))
     model = models(*costs.shape, 1, np.inf)[1]
     model.nbrs_model.costs = costs
-    observed = []
-    original = retrieval._bounded_competition
-
-    def record(*args):
-        certified = original(*args)
-        observed.append(certified.copy())
-        return certified
-
-    monkeypatch.setattr(retrieval, '_bounded_competition', record)
     model.match()
-    assert observed[0][:2].all()
-    assert not observed[1][:2].any()
+    # Cases 0 and 1 are certified by (d) at depth 2; case 2 later takes control 1,
+    # which breaks their bound and sends them back to the queue.
+    assert model.candidate_retrieval_stats_['certificate_requeues'] > 0
     assert np.all(model.candidate_horizons_[:2] > 2)
     assert objective(model, False) == full_reference(costs, 1, np.inf, False)
+    certify(model)
 
 
-def test_competition_certificate_reuse_tracks_its_own_controls():
+def close(found, expected):
+    """Same counts; float32 costs may sum to optima that differ in the last bits."""
+    assert found[:2] == expected[:2]
+    assert math.isclose(found[2], expected[2], rel_tol=1e-9, abs_tol=1e-9)
+
+
+def algorithm_1(costs, ratio, threshold):
+    """Scalar Algorithm 1 (Supplementary Section S1): the horizons the kernel must reproduce."""
+    cases, controls = costs.shape
+    cap = min(cases * ratio, controls)
+    order = np.lexsort((np.broadcast_to(np.arange(controls), costs.shape), costs), axis=1)
+    lists = [[int(j) for j in order[i] if costs[i, j] <= threshold] for i in range(cases)]
+    prefix = [[] for _ in range(cases)]
+    holders = {}
+
+    def certified(i):
+        if len(prefix[i]) == len(lists[i]) or len(prefix[i]) >= cap:
+            return True
+        if sum(len(holders[j]) == 1 for j in prefix[i]) >= ratio:
+            return True
+        shared = {}
+        for j in prefix[i]:
+            for h in holders[j]:
+                if h != i:
+                    shared[h] = shared.get(h, 0) + 1
+        return len(prefix[i]) - sum(min(ratio, c) for c in shared.values()) >= ratio
+
+    queue = list(range(cases))
+    while queue:
+        i = queue.pop(0)
+        if certified(i):
+            continue
+        j = lists[i][len(prefix[i])]
+        prefix[i].append(j)
+        holders.setdefault(j, []).append(i)
+        queue.append(i)
+        for h in holders[j]:
+            if h != i and h not in queue and not certified(h):
+                queue.append(h)
+    return np.array([len(p) for p in prefix])
+
+
+@pytest.mark.parametrize('seed', range(12))
+def test_kernel_reproduces_scalar_algorithm_1(seed, monkeypatch):
     from rdmatcher import _candidate_retrieval as retrieval
-
-    rows = retrieval.NeighborRows(2, np.int32)
-    rows[np.array([0, 1])] = np.array([[0, 1], [1, 2]], dtype=np.int32)
-    horizons = np.array([2, 2], dtype=np.int32)
-    changed = np.array([1, 1, 2], dtype=np.int32)
-    stamps = np.array([1, 1], dtype=np.int32)
-    candidates = np.array([0, 1])
-    reuse = retrieval._unchanged_certificates(
-        rows.rows, horizons, changed, stamps, candidates)
-    np.testing.assert_array_equal(reuse, [True, False])
-    np.testing.assert_array_equal(stamps, [1, -1])
-
-    changed[1] = 3
-    reuse = retrieval._unchanged_certificates(
-        rows.rows, horizons, changed, stamps, candidates)
-    assert not reuse.any()
+    # Tiny pools force the pool growth paths.
+    monkeypatch.setattr(retrieval, '_POOL_MIN', 4)
+    # Saturation bit-sets for every case with more than two competitors.
+    monkeypatch.setattr(retrieval, '_BITSET_DENSITY', 1 << 40)
+    rng = np.random.default_rng(seed)
+    cases, controls = int(rng.integers(3, 25)), int(rng.integers(5, 60))
+    for ratio in (1, 2, 3):
+        for threshold in (np.inf, 2.0):
+            # Integer costs: many ties; a 1-D layout: heavy, nested overlap.
+            if seed % 2:
+                costs = rng.integers(0, 5, (cases, controls)).astype(np.float32)
+            else:
+                costs = np.abs(rng.normal(0, 1, (cases, 1)) - rng.normal(0.5, 1.5, (1, controls)))
+                costs = costs.astype(np.float32)
+            model = models(cases, controls, ratio, threshold)[1]
+            model.nbrs_model.costs = costs
+            model.match(global_optimal=True, competitive_match=False, prioritize_coverage=True,
+                        solver='scipy_sparse', batch_size=3)
+            np.testing.assert_array_equal(model.candidate_horizons_,
+                                          algorithm_1(costs, ratio, threshold))
+            close(objective(model, True), full_reference(costs, ratio, threshold, True))
+            certify(model)
 
 
 def test_competition_preserves_each_count_vector_at_ratio_two():
@@ -286,32 +326,22 @@ def test_competition_preserves_each_count_vector_at_ratio_two():
                 assert total == expected
 
 
-def test_competition_budget_and_failed_bound_reuse():
-    from rdmatcher import _candidate_retrieval as retrieval
+def test_dense_one_dimensional_overlap_keeps_short_prefixes():
+    """Treated cases outnumber nearby controls on a line (as with a propensity score).
 
-    rows = retrieval.NeighborRows(3, np.int32)
-    rows[np.array([0])] = np.array([[0, 1]], dtype=np.int32)
-    rows[np.array([1, 2])] = np.array([[0], [1]], dtype=np.int32)
-    horizons = np.array([2, 1, 1], dtype=np.int32)
-    degree = np.array([2, 2], dtype=np.int32)
-    candidates = np.array([0])
-    bounds = np.zeros(3, dtype=np.int32)
-    work = np.zeros(2, dtype=np.int64)
-
-    # An interrupted walk has not seen all the competitors.
-    result = retrieval._bounded_competition(
-        rows.rows, horizons, degree, candidates, 1, bounds, 1, work)
-    assert not result[0]
-    assert work[0] == 1
-
-    work[:] = 0
-    result = retrieval._bounded_competition(
-        rows.rows, horizons, degree, candidates, 1, bounds, 10, work)
-    assert not result[0]
-    assert bounds[0] == 2
-
-    work[:] = 0
-    result = retrieval._bounded_competition(
-        rows.rows, horizons, degree, candidates, 1, bounds, 10, work)
-    assert not result[0]
-    np.testing.assert_array_equal(work, [0, 1])
+    Expanding all cases together and testing (d) only at checkpoints drove such cases to the
+    cap C*k (90,000 edges here); Algorithm 1 certifies them with short prefixes."""
+    rng = np.random.default_rng(5)
+    cases, controls = 300, 3000
+    treated = rng.normal(2.0, 0.3, cases)
+    pool = np.r_[rng.normal(0.0, 1.0, controls - 600), rng.normal(2.0, 0.3, 600)]
+    costs = np.abs(treated[:, None] - pool[None, :]).astype(np.float32)
+    model = models(cases, controls, 1, np.inf)[1]
+    model.nbrs_model.costs = costs
+    model.match(global_optimal=True, competitive_match=False, prioritize_coverage=True,
+                solver='scipy_sparse', batch_size=10)
+    horizons = model.candidate_horizons_
+    np.testing.assert_array_equal(horizons, algorithm_1(costs, 1, np.inf))
+    assert horizons.sum() < 10 * cases
+    close(objective(model, True), full_reference(costs, 1, np.inf, True))
+    certify(model)

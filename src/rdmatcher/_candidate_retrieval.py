@@ -36,183 +36,262 @@ def _matches_prefix(buffer, rows, values):
     return True
 
 
-@njit(cache=True)
-def _unchanged_certificates(indices, horizons, changed_at, witnessed_at, candidates):
-    """Reuse a whole-prefix certificate until one of its controls gains an edge."""
-    reusable = np.zeros(len(horizons), dtype=np.bool_)
-    for row in candidates:
-        stamp = witnessed_at[row]
-        if stamp < 0:
-            continue
-        reusable[row] = True
-        for control in indices[row][:horizons[row]]:
-            if changed_at[control] > stamp:
-                reusable[row] = False
-                witnessed_at[row] = -1
-                break
-    return reusable
+_PAIR_TABLE_MIN = 8
+_HOLDER_MIN = 4
+_POOL_MIN = 1 << 16
+# A case with more competitors than one per this many cases also gets a bit-set of its
+# saturated competitors, at most twice the size of its competitor table.
+_BITSET_DENSITY = 128
 
 
 @njit(cache=True)
-def _bounded_competition(indices, horizons, degree, candidates, ratio,
-                         lower_bounds, visit_budget, work):
-    """Certify unresolved rows on one snapshot of the activated prefixes."""
-    certified = np.zeros(len(horizons), dtype=np.bool_)
-    # A control shared by more than limit + 1 cases already exposes too many
-    # competitors; rule such rows out before building incidence lists.
-    requested = np.zeros(len(degree), dtype=np.bool_)
-    plausible = []
-    for row in candidates:
-        width = horizons[row]
-        limit = width - ratio
-        if limit < lower_bounds[row]:
-            work[1] += 1
-            continue
-        ids = indices[row][:width]
-        possible = True
-        for control in ids:
-            if degree[control] > limit + 1:
-                lower_bounds[row] = max(lower_bounds[row], degree[control] - 1)
-                possible = False
-                break
-        if possible:
-            plausible.append(row)
-            for control in ids:
-                if degree[control] > 1:
-                    requested[control] = True
-    if not plausible:
-        return certified
-
-    offsets = np.empty(len(degree) + 1, dtype=np.int64)
-    offsets[0] = 0
-    for control in range(len(degree)):
-        offsets[control + 1] = offsets[control] + (degree[control] if requested[control] else 0)
-    incident = np.empty(offsets[-1], dtype=np.int32)
-    cursor = offsets[:-1].copy()
-    for row in range(len(horizons)):
-        for control in indices[row][:horizons[row]]:
-            if requested[control]:
-                incident[cursor[control]] = row
-                cursor[control] += 1
-
-    counts = np.zeros(len(horizons), dtype=np.int32)
-    touched = np.empty(len(horizons), dtype=np.int32)
-    visited = 0
-    for row in plausible:
-        if visited >= visit_budget:
-            break
-        limit = horizons[row] - ratio
-        total = length = 0
-        for control in indices[row][:horizons[row]]:
-            start = offsets[control]
-            end = start + min(offsets[control + 1] - start, visit_budget - visited)
-            for pos in range(start, end):
-                competitor = incident[pos]
-                if competitor == row or counts[competitor] == ratio:
-                    continue
-                if counts[competitor] == 0:
-                    touched[length] = competitor
-                    length += 1
-                counts[competitor] += 1
-                total += 1
-                if total > limit:
-                    end = pos + 1
-                    break
-            visited += end - start
-            if total > limit or visited >= visit_budget:
-                break
-        lower_bounds[row] = max(lower_bounds[row], total)
-        # An interrupted traversal supplies a lower bound, never a certificate.
-        certified[row] = visited < visit_budget and total <= limit
-        for competitor in touched[:length]:
-            counts[competitor] = 0
-    work[0] = visited
-    return certified
+def _mix(value):
+    mixed = np.uint64(value) * np.uint64(0x9E3779B97F4A7C15)
+    return mixed ^ (mixed >> np.uint64(31))
 
 
 @njit(cache=True)
-def _advance(indices, distances, loaded, horizons, usage, owners, safe,
-             queue, pending, state, affected, ratio, cap, threshold,
-             retrieval_limit, terminal, paused, checkpoint, track_degree,
-             changed_at, epoch):
-    """Process cached windows in queue order, pausing at the next cache miss."""
-    head, tail, size, visits, reads, activated = state
+def _reserve(pools, top, need):
+    """The pool, grown in place in its one-element list if `need` entries do not fit."""
+    pool = pools[0]
+    if top + need > len(pool):
+        grown = np.empty(max(2 * len(pool), top + need), dtype=pool.dtype)
+        grown[:top] = pool[:top]
+        pools[0] = grown
+        pool = grown
+    return pool
+
+
+@njit(cache=True)
+def _slot(pool, start, size, other, shift):
+    """Probe a case's competitor table: the entry for `other`, or the empty slot for it."""
+    mask = size - 1
+    slot = np.int64(_mix(other) & np.uint64(mask))
+    while True:
+        entry = np.int64(pool[start + slot])
+        if entry == -1 or (entry >> shift) == other:
+            return start + slot
+        slot = (slot + 1) & mask
+
+
+@njit(cache=True)
+def _room(case, extra, pairs, tables, state, shift):
+    """Grow a case's table, at most half full, so that `extra` more competitors fit.
+    tables[3 * case + j]: start, size, used."""
+    pool = pairs[0]
+    need = 2 * (tables[3 * case + 2] + extra)
+    if need <= tables[3 * case + 1]:
+        return pool
+    size = max(_PAIR_TABLE_MIN, 2 * tables[3 * case + 1])
+    while size < need:
+        size *= 2
+    top = state[9]
+    pool = _reserve(pairs, top, size)
+    pool[top:top + size] = -1
+    old = tables[3 * case]
+    for offset in range(tables[3 * case + 1]):
+        entry = np.int64(pool[old + offset])
+        if entry != -1:
+            pool[_slot(pool, top, size, entry >> shift, shift)] = entry
+    tables[3 * case] = top
+    tables[3 * case + 1] = size
+    state[9] = top + size
+    return pool
+
+
+@njit(cache=True)
+def _mark(case, other, flags, bit_start):
+    start = bit_start[case]
+    if start >= 0:
+        flags[start + (other >> 6)] |= np.int64(1) << (other & 63)
+
+
+@njit(cache=True)
+def _promote(case, pool, tables, bits, bit_start, state, shift, ratio, words, limit):
+    """Give a case with more than `limit` competitors a bit-set of its saturated pairs;
+    returns the bit pool, grown if needed."""
+    flags = bits[0]
+    if bit_start[case] >= 0 or tables[3 * case + 2] <= limit:
+        return flags
+    top = state[11]
+    flags = _reserve(bits, top, words)
+    flags[top:top + words] = 0
+    bit_start[case] = top
+    state[11] = top + words
+    low_bits = (np.int64(1) << shift) - 1
+    start = tables[3 * case]
+    for offset in range(tables[3 * case + 1]):
+        entry = np.int64(pool[start + offset])
+        if entry != -1 and (entry & low_bits) >= ratio:
+            _mark(case, entry >> shift, flags, bit_start)
+    return flags
+
+
+@njit(cache=True)
+def _add_holder(control, row, holders, holder_meta, state):
+    """holder_meta[3 * control + j]: start, count, size of the control's holder list."""
+    pool = holders[0]
+    count = holder_meta[3 * control + 1]
+    if count == holder_meta[3 * control + 2]:
+        size = max(_HOLDER_MIN, 2 * count)
+        top = state[10]
+        pool = _reserve(holders, top, size)
+        start = holder_meta[3 * control]
+        pool[top:top + count] = pool[start:start + count]
+        holder_meta[3 * control] = top
+        holder_meta[3 * control + 2] = size
+        state[10] = top + size
+    pool[holder_meta[3 * control] + count] = row
+    holder_meta[3 * control + 1] = count + 1
+
+
+@njit(cache=True)
+def _certified(row, terminal, horizons, safe, edges, competitors, ratio, cap, competition):
+    """Conditions (a)-(d): exhausted list, cap, k private controls, competition bound."""
+    return (terminal[row] or horizons[row] >= cap or safe[row] >= ratio
+            or (competition and edges[row] - competitors[row] >= ratio))
+
+
+@njit(cache=True)
+def _requeue(row, queue, pending, state):
+    queue[state[1]] = row
+    state[1] = (state[1] + 1) % len(queue)
+    pending[row] = True
+    state[2] += 1
+
+
+@njit(cache=True)
+def _advance(indices, distances, loaded, horizons, usage, owners, safe, edges, competitors,
+             holders, holder_meta, pairs, tables, bits, bit_start, words, limit, shift, queue,
+             pending, waiting, state, ratio, cap, threshold, retrieval_limit, terminal,
+             competition):
+    """Algorithm 1: take a case from the queue, stop it if certified, else append controls
+    and return it to the queue; a case whose certificate a new edge breaks is requeued.
+
+    Each case keeps its own competitor table (other case -> shared controls, saturating at
+    ``ratio``) and each control a contiguous list of its holders, so an append reads the
+    holders in order and probes only the appending case's table; the other case's table is
+    touched only when a pair's count changes. A case with many competitors also keeps a
+    bit-set of its saturated pairs, which an append tests before probing the table. A visit
+    appends as many controls as can be added before any condition could hold: one control
+    raises the private count and the length minus the competition by at most one each. The
+    retained graph is the same for every visiting order and batch size: other cases' growth
+    can only make a case harder to certify, so every fair order reaches the same smallest
+    certified graph. For the same reason a case whose next control is not loaded yet is set
+    aside in ``waiting`` (it stays pending) while the others continue; the call returns -2 once
+    only waiting cases remain, so they are loaded together, or -1 when every case is certified.
+    state: head, tail, size, visits, appended, pairs, saturated skips, pair probes, requeues,
+    pair top, holder top, bit top, waiting.
+    """
     count = len(queue)
-    while size:
-        if activated >= checkpoint:
-            state[:] = head, tail, size, visits, reads, activated
-            return -2
-        row = queue[head]
-        begin = horizons[row]
-        needs_edges = safe[row] < ratio and begin < cap and not terminal[row] and not paused[row]
-        if needs_edges and begin == loaded[row]:
-            state[:] = head, tail, size, visits, reads, activated
-            return row
-
-        head = (head + 1) % count
-        size -= 1
-        pending[row] = False
-        visits += 1
-        if not needs_edges:
+    low_bits = (np.int64(1) << shift) - 1
+    while state[2]:
+        row = queue[state[0]]
+        if _certified(row, terminal, horizons, safe, edges, competitors, ratio, cap, competition):
+            state[0] = (state[0] + 1) % count
+            state[2] -= 1
+            state[3] += 1
+            pending[row] = False
             continue
-
-        reads += 1
-        ids = indices[row]
-        costs = distances[row]
-        added = 0
-        n_affected = 0
-        needed = ratio - safe[row]
-        end = len(ids)
-        for position in range(begin, end):
-            control = ids[position]
-            cost = costs[position]
+        # Each control raises the private count and the length minus the competition by at
+        # most one, so this many controls can be appended before any condition could hold.
+        steps = min(ratio - safe[row], cap - horizons[row])
+        if competition:
+            steps = min(steps, ratio - (edges[row] - competitors[row]))
+        steps = max(steps, 1)
+        taken = 0
+        while taken < steps:
+            position = horizons[row]
+            if position == loaded[row]:
+                break
+            control = indices[row][position]
+            cost = distances[row][position]
             if control < 0 or not np.isfinite(cost) or cost > retrieval_limit:
                 terminal[row] = True
-                end = position
                 break
+            if taken == 0:
+                state[0] = (state[0] + 1) % count
+                state[2] -= 1
+                state[3] += 1
+                pending[row] = False
+            taken += 1
+            horizons[row] = position + 1
             if cost > threshold:
                 continue
+            state[4] += 1
+            edges[row] += 1
             degree = usage[control]
+            prior = owners[control] if degree == 1 else -1
             if degree == 0:
-                added += 1
                 owners[control] = row
-                usage[control] = 1
+                safe[row] += 1
             elif degree == 1:
-                prior = owners[control]
-                if prior >= 0:
-                    safe[prior] -= 1
-                    affected[n_affected] = prior
-                    n_affected += 1
+                safe[prior] -= 1
                 owners[control] = -1
-                usage[control] = 2
-            elif track_degree:
-                # Safe accounting saturates at two. The competition check uses exact degrees.
-                usage[control] += 1
-            if track_degree:
-                changed_at[control] = epoch
-            if added >= needed:
-                end = position + 1
-                break
-
-        safe[row] += added
-        horizons[row] = end
-        activated += end - begin
-        affected[n_affected] = row
-        n_affected += 1
-        # Preserve case order when multiple owners lost a safe control.
-        if n_affected > 1:
-            affected[:n_affected].sort()
-        for case in affected[:n_affected]:
-            if safe[case] < ratio and horizons[case] < cap and not terminal[case] and not paused[case] and not pending[case]:
-                queue[tail] = case
-                pending[case] = True
-                tail = (tail + 1) % count
-                size += 1
-    state[:] = head, tail, size, visits, reads, activated
-    return -1
-
-class CandidatePrefixChanged(RuntimeError):
-    """A larger neighbor query changed a previously retrieved prefix."""
+            usage[control] = degree + 1
+            if competition:
+                listed = holders[0]
+                start = holder_meta[3 * control]
+                pool = _room(row, degree, pairs, tables, state, shift)
+                flags = bits[0]
+                state[7] += degree
+                for offset in range(degree):
+                    other = np.int64(listed[start + offset])
+                    changed = False
+                    mine_bits = bit_start[row]
+                    if mine_bits >= 0 and (flags[mine_bits + (other >> 6)] >> (other & 63)) & 1:
+                        state[6] += 1
+                    else:
+                        mine = _slot(pool, tables[3 * row], tables[3 * row + 1], other, shift)
+                        entry = np.int64(pool[mine])
+                        if entry == -1:
+                            pool[mine] = (other << shift) | 1
+                            tables[3 * row + 2] += 1
+                            pool = _room(other, 1, pairs, tables, state, shift)
+                            pool[_slot(pool, tables[3 * other], tables[3 * other + 1], row,
+                                       shift)] = (np.int64(row) << shift) | 1
+                            tables[3 * other + 2] += 1
+                            state[5] += 1
+                            changed = True
+                            saturated = ratio == 1
+                        elif (entry & low_bits) < ratio:
+                            pool[mine] = entry + 1
+                            pool[_slot(pool, tables[3 * other], tables[3 * other + 1], row,
+                                       shift)] += 1
+                            changed = True
+                            saturated = (entry & low_bits) + 1 == ratio
+                        else:
+                            saturated = False   # already marked, or the case has no bit-set
+                        if changed:
+                            competitors[row] += 1
+                            competitors[other] += 1
+                            if saturated:
+                                _mark(row, other, flags, bit_start)
+                                _mark(other, row, flags, bit_start)
+                            flags = _promote(row, pool, tables, bits, bit_start, state, shift,
+                                             ratio, words, limit)
+                            flags = _promote(other, pool, tables, bits, bit_start, state, shift,
+                                             ratio, words, limit)
+                    if (changed or other == prior) and not pending[other] and not _certified(
+                            other, terminal, horizons, safe, edges, competitors, ratio, cap,
+                            competition):
+                        _requeue(other, queue, pending, state)
+                        state[8] += 1
+                _add_holder(control, row, holders, holder_meta, state)
+            elif prior >= 0 and not pending[prior] and not _certified(
+                    prior, terminal, horizons, safe, edges, competitors, ratio, cap, competition):
+                _requeue(prior, queue, pending, state)
+                state[8] += 1
+        if taken == 0:
+            if terminal[row]:
+                continue  # certified by (a); removed on the next pass
+            state[0] = (state[0] + 1) % count
+            state[2] -= 1
+            waiting[state[12]] = row
+            state[12] += 1
+            continue
+        _requeue(row, queue, pending, state)
+    return -2 if state[12] else -1
 
 
 def candidate_masks(indices, distances, usage, threshold, safe_matches, fuzzy_limit=None):
@@ -311,115 +390,78 @@ class LazyNeighbors:
         self.stats['prefix_copied_bytes'] = self.stats.get('prefix_copied_bytes', 0) + distances.nbytes + indices.nbytes
 
     def expand(self, ratio, threshold, *, fuzzy_limit=None, competition=False):
-        """Activate ordered prefixes until every case has a stopping condition."""
+        """Activate ordered prefixes until every case satisfies a stopping condition.
+
+        Cases are processed as in Algorithm 1: a case taken from the queue that is not certified
+        gains controls and returns to the back of the queue. With ``competition`` the bound (d)
+        is tracked exactly as edges are added; otherwise only (a)-(c) stop a case.
+        """
         count = len(self.loaded)
         cap = self.cap
         controls = len(self.matcher.X_control)
-        first_ids = self.indices[:, 0]
-        first_costs = self.distances[:, 0].astype(np.float64, copy=False)
         retrieval_limit = threshold if fuzzy_limit is None else max(threshold, fuzzy_limit)
-        terminal = (first_ids < 0) | ~np.isfinite(first_costs) | (first_costs > retrieval_limit)
-        first_valid = ~terminal & (first_costs <= threshold)
-        horizons = (~terminal).astype(np.int32)
-        usage = np.bincount(first_ids[first_valid], minlength=controls)
-        usage = usage.astype(np.int32) if competition else np.minimum(2, usage).astype(np.uint8)
+        shift = max(1, int(ratio).bit_length())
+        horizons = np.zeros(count, dtype=np.int32)
+        terminal = np.zeros(count, dtype=np.bool_)
+        usage = np.zeros(controls, dtype=np.int32)
         owners = np.full(controls, -1, dtype=np.int32)
-        first = np.flatnonzero(first_valid & (usage[np.maximum(first_ids, 0)] == 1))
-        owners[first_ids[first]] = first
         safe = np.zeros(count, dtype=np.int32)
-        safe[first] = 1
+        edges = np.zeros(count, dtype=np.int32)
+        competitors = np.zeros(count, dtype=np.int32)
+        pool = _POOL_MIN if competition else 0
+        holders = List([np.empty(pool, dtype=np.int32)])
+        holder_meta = np.zeros(3 * controls if competition else 0, dtype=np.int64)
+        # A table entry packs the other case and the shared count; 32 bits when they fit.
+        entry_type = np.int32 if (count << shift) < np.iinfo(np.int32).max else np.int64
+        pairs = List([np.full(pool, -1, dtype=entry_type)])
+        tables = np.zeros(3 * count if competition else 0, dtype=np.int64)
+        bits = List([np.zeros(pool, dtype=np.int64)])
+        bit_start = np.full(count if competition else 0, -1, dtype=np.int64)
+        words = (count + 63) // 64
+        limit = max(_PAIR_TABLE_MIN, count // _BITSET_DENSITY)
+        queue = np.arange(count, dtype=np.int32)
+        pending = np.ones(count, dtype=np.bool_)
+        waiting = np.empty(count, dtype=np.int32)
+        # head, tail, size, visits, appended, pairs, saturated skips, pair probes, requeues,
+        # pair top, holder top, bit top, waiting
+        state = np.zeros(13, dtype=np.int64)
+        state[2] = count
+        threshold = np.float64(threshold)
+        retrieval_limit = np.float64(retrieval_limit)
+        rounds = 0
+        while _advance(self.indices.rows, self.distances.rows, self.loaded, horizons, usage,
+                       owners, safe, edges, competitors, holders, holder_meta, pairs, tables,
+                       bits, bit_start, words, limit, shift, queue, pending, waiting, state,
+                       ratio, cap, threshold, retrieval_limit, terminal, competition) == -2:
+            # Only cases at the end of their loaded prefix remain: load them in one request
+            # and return them to the queue.
+            rows = waiting[:state[12]].copy()
+            self.ensure(rows, horizons[rows] + 1)
+            if np.any(self.loaded[rows] <= horizons[rows]):
+                raise RuntimeError('Neighbor retrieval returned no further entries for a case')
+            slots = (state[1] + np.arange(len(rows))) % count
+            queue[slots] = rows
+            state[1] = (state[1] + len(rows)) % count
+            state[2] += len(rows)
+            state[12] = 0
+            rounds += 1
 
-        pending = (safe < ratio) & (horizons < cap) & ~terminal
-        initial = np.flatnonzero(pending)
-        queue = np.empty(count, dtype=np.int32)
-        queue[:len(initial)] = initial
-        state = np.array([0, len(initial) % max(count, 1), len(initial), 0, 0,
-                          horizons.sum()], dtype=np.int64)
-        affected = np.empty(cap + 1, dtype=np.int32)
-        paused = np.zeros(count, dtype=bool)
-        # Check dependencies at geometric intervals and when the queue drains.
-        initial_edges = int(state[5])
-        checkpoint = initial_edges + max(1, len(initial)) if competition else np.iinfo(np.int64).max
-        checks = 0
-        competition_sec = 0.
-        lower_bounds = np.zeros(count, dtype=np.int32)
-        work = np.zeros(2, dtype=np.int64)
-        last_check_edges = initial_edges
-        # Run unbounded checks until this many edges are activated; short prefixes
-        # often resolve cascades cheaply.
-        budget_start = count * min(1024, max(1, cap // 16))
-        competitor_visits = skipped_checks = budget_hits = 0
-        changed_at = np.zeros(controls if competition else 0, dtype=np.int32)
-        witnessed_at = np.full(count, -1, dtype=np.int32)
-        reused_checks = 0
-        deep_refill = False
-        while state[2]:
-            row = _advance(self.indices.rows, self.distances.rows, self.loaded,
-                           horizons, usage, owners, safe, queue, pending, state,
-                           affected, ratio, cap, threshold, retrieval_limit, terminal,
-                           paused, checkpoint, competition, changed_at, checks + 1)
-            if row >= 0:
-                exhausted = pending & ~terminal & ~paused & (horizons >= self.loaded)
-                exhausted[row] = False
-                rows = np.append(np.flatnonzero(exhausted), row)
-                self.ensure(rows, horizons[rows] + 1, deep=deep_refill)
-            elif competition and (row == -2 or paused.any()):
-                start = perf_counter()
-                unresolved = (safe < ratio) & (horizons < cap) & ~terminal
-                current_edges = int(state[5])
-                visit_budget = np.iinfo(np.int64).max
-                if current_edges - initial_edges >= budget_start:
-                    visit_budget = min(8_000_000, max(64, count,
-                                                      2 * (current_edges - last_check_edges)))
-                work[:] = 0
-                # Revalidate changed provisional stops first. Unchecked rows resume expansion.
-                candidates = np.concatenate((np.flatnonzero(unresolved & paused),
-                                             np.flatnonzero(unresolved & ~paused)))
-                witnessed = _unchanged_certificates(
-                    self.indices.rows, horizons, changed_at, witnessed_at, candidates)
-                checked = _bounded_competition(
-                    self.indices.rows, horizons, usage, candidates[~witnessed[candidates]],
-                    ratio, lower_bounds, visit_budget, work)
-                witnessed_at[checked] = checks + 1
-                paused = witnessed | checked
-                reused_checks += int(witnessed.sum())
-                deep_refill = work[0] >= visit_budget
-                competitor_visits += int(work[0])
-                skipped_checks += int(work[1])
-                budget_hits += int(deep_refill)
-                last_check_edges = current_edges
-                # Keep waiting rows in queue order. Requeue invalidated certificates.
-                waiting = queue[(state[0] + np.arange(state[2])) % count]
-                waiting = waiting[unresolved[waiting] & ~paused[waiting]]
-                pending[:] = False
-                pending[waiting] = True
-                resumed = np.flatnonzero(unresolved & ~paused & ~pending)
-                active = np.concatenate((waiting, resumed))
-                pending[resumed] = True
-                queue[:len(active)] = active
-                state[:3] = 0, len(active) % count, len(active)
-                # Space out costly checks when their traversal budget is exhausted.
-                growth = 4 if deep_refill else 2
-                checkpoint = initial_edges + max(1, (current_edges - initial_edges) * growth)
-                checks += 1
-                competition_sec += perf_counter() - start
-
-        assert np.all((safe >= ratio) | (horizons == cap) | terminal | paused)
-        self.competition_certified = paused
+        certified_by_competition = (~terminal & (horizons < cap) & (safe < ratio)) if competition else (
+            np.zeros(count, dtype=np.bool_))
+        self.competition_certified = certified_by_competition
         self.exhausted_eligibility = terminal
         visits = int(state[3])
         self.stats.update(expansion_backend='compiled_case_queue',
-                          case_visits=visits, window_reads=int(state[4]),
+                          case_visits=visits, activated_edges=int(state[4]),
                           exhausted_eligibility_rows=int(terminal.sum()),
-                          competition_checks=checks, competition_sec=competition_sec,
-                          competition_visited_entries=competitor_visits,
-                          competition_lower_bound_skips=skipped_checks,
-                          competition_budget_hits=budget_hits,
-                          competition_witness_reuses=reused_checks,
-                          competition_certified_rows=int(paused.sum()))
+                          competition_pairs=int(state[5]), competition_pair_probes=int(state[7]),
+                          competition_saturated_skips=int(state[6]),
+                          competition_bitset_rows=int((bit_start >= 0).sum()),
+                          certificate_requeues=int(state[8]), loading_rounds=rounds,
+                          competition_certified_rows=int(certified_by_competition.sum()))
         return horizons, usage, visits
 
-    def ensure(self, rows, required, *, deep=False):
+    def ensure(self, rows, required):
         required = np.asarray(required)
         missing = self.loaded[rows] < required
         rows, required = (rows[missing], required[missing])
@@ -428,19 +470,17 @@ class LazyNeighbors:
         exact_prefix = bool(getattr(self, "provider", None)
                             and getattr(self.provider, "exact_prefix", False))
         # The first fetch is exactly the requested prefix; refetches of rows that
-        # exhausted their cache grow geometrically.
+        # exhausted their cache grow geometrically, rounded up to a power of two so that rows
+        # loaded together share requests.
         growth = getattr(getattr(self, 'provider', None), 'prefix_growth', 2)
         targets = np.where(self.loaded[rows] == 0, required,
                            np.maximum(required, self.loaded[rows] * growth))
+        refetch = self.loaded[rows] > 0
+        targets[refetch] = 1 << np.ceil(np.log2(targets[refetch])).astype(np.int64)
         targets = np.minimum(self.cap, targets)
         for target in np.unique(targets):
             group = rows[targets == target]
             batch_size = self.batch_size
-            if deep and exact_prefix and target == self.cap:
-                # Bound transient query results while batching deep requests.
-                batch_size = max(batch_size, min(8 * batch_size, 1_000_000 // int(target)))
-                if batch_size > self.batch_size:
-                    self.stats['deep_refill_rows'] = self.stats.get('deep_refill_rows', 0) + len(group)
             for start in range(0, len(group), batch_size):
                 batch = group[start:start + batch_size]
                 fetch = int(target) if exact_prefix else min(self.cap, int(target) + 1)
