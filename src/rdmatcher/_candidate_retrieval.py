@@ -15,6 +15,11 @@ def _empty_rows(count, empty):
 
 
 @njit(cache=True)
+def _row(rows, row):
+    return rows[row]
+
+
+@njit(cache=True)
 def _replace_rows(buffer, rows, values):
     delta = 0
     for offset, row in enumerate(rows):
@@ -51,14 +56,12 @@ def _mix(value):
 
 
 @njit(cache=True)
-def _reserve(pools, top, need):
-    """The pool, grown in place in its one-element list if `need` entries do not fit."""
-    pool = pools[0]
+def _reserve(pool, top, need):
+    """The pool, or a larger copy of it if `need` entries from `top` do not fit."""
     if top + need > len(pool):
         grown = np.empty(max(2 * len(pool), top + need), dtype=pool.dtype)
         grown[:top] = pool[:top]
-        pools[0] = grown
-        pool = grown
+        return grown
     return pool
 
 
@@ -75,10 +78,9 @@ def _slot(pool, start, size, other, shift):
 
 
 @njit(cache=True)
-def _room(case, extra, pairs, tables, state, shift):
-    """Grow a case's table, at most half full, so that `extra` more competitors fit.
-    tables[3 * case + j]: start, size, used."""
-    pool = pairs[0]
+def _room(case, extra, pool, tables, state, shift):
+    """Grow a case's table, at most half full, so that `extra` more competitors fit;
+    returns the pair pool, grown if needed. tables[3 * case + j]: start, size, used."""
     need = 2 * (tables[3 * case + 2] + extra)
     if need <= tables[3 * case + 1]:
         return pool
@@ -86,7 +88,7 @@ def _room(case, extra, pairs, tables, state, shift):
     while size < need:
         size *= 2
     top = state[9]
-    pool = _reserve(pairs, top, size)
+    pool = _reserve(pool, top, size)
     pool[top:top + size] = -1
     old = tables[3 * case]
     for offset in range(tables[3 * case + 1]):
@@ -107,14 +109,13 @@ def _mark(case, other, flags, bit_start):
 
 
 @njit(cache=True)
-def _promote(case, pool, tables, bits, bit_start, state, shift, ratio, words, limit):
+def _promote(case, pool, tables, flags, bit_start, state, shift, ratio, words, limit):
     """Give a case with more than `limit` competitors a bit-set of its saturated pairs;
     returns the bit pool, grown if needed."""
-    flags = bits[0]
     if bit_start[case] >= 0 or tables[3 * case + 2] <= limit:
         return flags
     top = state[11]
-    flags = _reserve(bits, top, words)
+    flags = _reserve(flags, top, words)
     flags[top:top + words] = 0
     bit_start[case] = top
     state[11] = top + words
@@ -128,14 +129,14 @@ def _promote(case, pool, tables, bits, bit_start, state, shift, ratio, words, li
 
 
 @njit(cache=True)
-def _add_holder(control, row, holders, holder_meta, state):
-    """holder_meta[3 * control + j]: start, count, size of the control's holder list."""
-    pool = holders[0]
+def _add_holder(control, row, pool, holder_meta, state):
+    """Append a holder to a control's list; returns the holder pool, grown if needed.
+    holder_meta[3 * control + j]: start, count, size of the control's holder list."""
     count = holder_meta[3 * control + 1]
     if count == holder_meta[3 * control + 2]:
         size = max(_HOLDER_MIN, 2 * count)
         top = state[10]
-        pool = _reserve(holders, top, size)
+        pool = _reserve(pool, top, size)
         start = holder_meta[3 * control]
         pool[top:top + count] = pool[start:start + count]
         holder_meta[3 * control] = top
@@ -143,6 +144,7 @@ def _add_holder(control, row, holders, holder_meta, state):
         state[10] = top + size
     pool[holder_meta[3 * control] + count] = row
     holder_meta[3 * control + 1] = count + 1
+    return pool
 
 
 @njit(cache=True)
@@ -179,7 +181,8 @@ def _advance(indices, distances, loaded, horizons, usage, owners, safe, edges, c
     can only make a case harder to certify, so every fair order reaches the same smallest
     certified graph. For the same reason a case whose next control is not loaded yet is set
     aside in ``waiting`` (it stays pending) while the others continue; the call returns -2 once
-    only waiting cases remain, so they are loaded together, or -1 when every case is certified.
+    only waiting cases remain, so they are loaded together, or -1 when every case is certified,
+    with the holder, pair and bit pools, which grow during the call.
     state: head, tail, size, visits, appended, pairs, saturated skips, pair probes, requeues,
     pair top, holder top, bit top, waiting.
     """
@@ -230,34 +233,32 @@ def _advance(indices, distances, loaded, horizons, usage, owners, safe, edges, c
                 owners[control] = -1
             usage[control] = degree + 1
             if competition:
-                listed = holders[0]
                 start = holder_meta[3 * control]
-                pool = _room(row, degree, pairs, tables, state, shift)
-                flags = bits[0]
+                pairs = _room(row, degree, pairs, tables, state, shift)
                 state[7] += degree
                 for offset in range(degree):
-                    other = np.int64(listed[start + offset])
+                    other = np.int64(holders[start + offset])
                     changed = False
                     mine_bits = bit_start[row]
-                    if mine_bits >= 0 and (flags[mine_bits + (other >> 6)] >> (other & 63)) & 1:
+                    if mine_bits >= 0 and (bits[mine_bits + (other >> 6)] >> (other & 63)) & 1:
                         state[6] += 1
                     else:
-                        mine = _slot(pool, tables[3 * row], tables[3 * row + 1], other, shift)
-                        entry = np.int64(pool[mine])
+                        mine = _slot(pairs, tables[3 * row], tables[3 * row + 1], other, shift)
+                        entry = np.int64(pairs[mine])
                         if entry == -1:
-                            pool[mine] = (other << shift) | 1
+                            pairs[mine] = (other << shift) | 1
                             tables[3 * row + 2] += 1
-                            pool = _room(other, 1, pairs, tables, state, shift)
-                            pool[_slot(pool, tables[3 * other], tables[3 * other + 1], row,
-                                       shift)] = (np.int64(row) << shift) | 1
+                            pairs = _room(other, 1, pairs, tables, state, shift)
+                            pairs[_slot(pairs, tables[3 * other], tables[3 * other + 1], row,
+                                        shift)] = (np.int64(row) << shift) | 1
                             tables[3 * other + 2] += 1
                             state[5] += 1
                             changed = True
                             saturated = ratio == 1
                         elif (entry & low_bits) < ratio:
-                            pool[mine] = entry + 1
-                            pool[_slot(pool, tables[3 * other], tables[3 * other + 1], row,
-                                       shift)] += 1
+                            pairs[mine] = entry + 1
+                            pairs[_slot(pairs, tables[3 * other], tables[3 * other + 1], row,
+                                        shift)] += 1
                             changed = True
                             saturated = (entry & low_bits) + 1 == ratio
                         else:
@@ -266,18 +267,18 @@ def _advance(indices, distances, loaded, horizons, usage, owners, safe, edges, c
                             competitors[row] += 1
                             competitors[other] += 1
                             if saturated:
-                                _mark(row, other, flags, bit_start)
-                                _mark(other, row, flags, bit_start)
-                            flags = _promote(row, pool, tables, bits, bit_start, state, shift,
-                                             ratio, words, limit)
-                            flags = _promote(other, pool, tables, bits, bit_start, state, shift,
-                                             ratio, words, limit)
+                                _mark(row, other, bits, bit_start)
+                                _mark(other, row, bits, bit_start)
+                            bits = _promote(row, pairs, tables, bits, bit_start, state, shift,
+                                            ratio, words, limit)
+                            bits = _promote(other, pairs, tables, bits, bit_start, state, shift,
+                                            ratio, words, limit)
                     if (changed or other == prior) and not pending[other] and not _certified(
                             other, terminal, horizons, safe, edges, competitors, ratio, cap,
                             competition):
                         _requeue(other, queue, pending, state)
                         state[8] += 1
-                _add_holder(control, row, holders, holder_meta, state)
+                holders = _add_holder(control, row, holders, holder_meta, state)
             elif prior >= 0 and not pending[prior] and not _certified(
                     prior, terminal, horizons, safe, edges, competitors, ratio, cap, competition):
                 _requeue(prior, queue, pending, state)
@@ -291,7 +292,7 @@ def _advance(indices, distances, loaded, horizons, usage, owners, safe, edges, c
             state[12] += 1
             continue
         _requeue(row, queue, pending, state)
-    return -2 if state[12] else -1
+    return (-2 if state[12] else -1), holders, pairs, bits
 
 
 def candidate_masks(indices, distances, usage, threshold, safe_matches, fuzzy_limit=None):
@@ -326,10 +327,15 @@ def candidate_values(indices, distances, mask):
 
 
 class NeighborRows:
-    """Variable-length rows with the indexing used by horizon expansion."""
+    """Variable-length rows with the indexing used by horizon expansion.
+
+    Rows are read through compiled functions: indexing a typed list from Python compiles
+    its accessors again in every process.
+    """
 
     def __init__(self, count, dtype):
         self.dtype = np.dtype(dtype)
+        self.count = count
         self.rows = _empty_rows(count, np.empty(0, dtype=dtype))
         self.nbytes = 0
 
@@ -338,12 +344,12 @@ class NeighborRows:
 
     def __getitem__(self, key):
         if not isinstance(key, tuple):
-            return self.rows[int(key)]
+            return _row(self.rows, int(key))
         rows, columns = key
-        rows = np.arange(len(self.rows))[rows] if isinstance(rows, slice) else np.asarray(rows)
+        rows = np.arange(self.count)[rows] if isinstance(rows, slice) else np.asarray(rows)
         rows = np.atleast_1d(rows)
         columns = np.broadcast_to(columns, rows.shape)
-        return np.asarray([self.rows[int(r)][int(c)] for r, c in zip(rows, columns)], dtype=self.dtype)
+        return np.asarray([_row(self.rows, int(r))[int(c)] for r, c in zip(rows, columns)], dtype=self.dtype)
 
     def __setitem__(self, key, values):
         if isinstance(key, tuple):
@@ -409,13 +415,13 @@ class LazyNeighbors:
         edges = np.zeros(count, dtype=np.int32)
         competitors = np.zeros(count, dtype=np.int32)
         pool = _POOL_MIN if competition else 0
-        holders = List([np.empty(pool, dtype=np.int32)])
+        holders = np.empty(pool, dtype=np.int32)
         holder_meta = np.zeros(3 * controls if competition else 0, dtype=np.int64)
         # A table entry packs the other case and the shared count; 32 bits when they fit.
         entry_type = np.int32 if (count << shift) < np.iinfo(np.int32).max else np.int64
-        pairs = List([np.full(pool, -1, dtype=entry_type)])
+        pairs = np.full(pool, -1, dtype=entry_type)
         tables = np.zeros(3 * count if competition else 0, dtype=np.int64)
-        bits = List([np.zeros(pool, dtype=np.int64)])
+        bits = np.zeros(pool, dtype=np.int64)
         bit_start = np.full(count if competition else 0, -1, dtype=np.int64)
         words = (count + 63) // 64
         limit = max(_PAIR_TABLE_MIN, count // _BITSET_DENSITY)
@@ -429,10 +435,14 @@ class LazyNeighbors:
         threshold = np.float64(threshold)
         retrieval_limit = np.float64(retrieval_limit)
         rounds = 0
-        while _advance(self.indices.rows, self.distances.rows, self.loaded, horizons, usage,
-                       owners, safe, edges, competitors, holders, holder_meta, pairs, tables,
-                       bits, bit_start, words, limit, shift, queue, pending, waiting, state,
-                       ratio, cap, threshold, retrieval_limit, terminal, competition) == -2:
+        while True:
+            status, holders, pairs, bits = _advance(
+                self.indices.rows, self.distances.rows, self.loaded, horizons, usage, owners,
+                safe, edges, competitors, holders, holder_meta, pairs, tables, bits, bit_start,
+                words, limit, shift, queue, pending, waiting, state, ratio, cap, threshold,
+                retrieval_limit, terminal, competition)
+            if status == -1:
+                break
             # Only cases at the end of their loaded prefix remain: load them in one request
             # and return them to the queue.
             rows = waiting[:state[12]].copy()
