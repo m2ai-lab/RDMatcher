@@ -213,11 +213,12 @@ def test_full_eligible_assignment_with_forbidden_edges(ratio):
         expanded = np.repeat(costs, ratio, axis=0)
         oracle = np.full((slots, costs.shape[1]+slots), np.inf)
         oracle[:, :costs.shape[1]] = expanded
-        oracle[np.arange(slots), costs.shape[1]+np.arange(slots)] = 1e6
+        # Slot-maximizing oracle: an unfilled slot costs more than any total distance (costs <= 1).
+        oracle[np.arange(slots), costs.shape[1]+np.arange(slots)] = slots + 1
         rows, cols = linear_sum_assignment(oracle)
         selected = cols < costs.shape[1]
         rdm = model(costs)
-        rdm.rare_matching(np.inf, ratio)
+        rdm.rare_matching(np.inf, ratio, matching=MatchingOptions(prioritize_coverage=False))
         diag = rdm.assignment_diagnostics_
         assert diag['matched_control_count'] == selected.sum()
         assert diag['total_matching_distance'] == pytest.approx(oracle[rows[selected], cols[selected]].sum(), abs=1e-12)

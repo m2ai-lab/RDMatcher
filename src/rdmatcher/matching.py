@@ -115,18 +115,24 @@ def _coverage_priority_mask(n_rows, coverage_priority=None):
     return values
 
 
-def _assignment_penalty_levels(
-    n_slots,
-    max_abs_edge_cost,
-    base_unmatched_penalty=1_000_000.0,
-    prioritize_coverage=False,
-):
-    """Build penalties for opt-in coverage, slot-fill, and distance priorities."""
-    if n_slots <= 0 or not prioritize_coverage:
-        return float(base_unmatched_penalty), float(base_unmatched_penalty)
-    distance_span = float(n_slots) * float(max_abs_edge_cost)
-    extra_slot_penalty = max(float(base_unmatched_penalty), distance_span + 1.0)
-    coverage_penalty = float(n_slots) * extra_slot_penalty + distance_span + 1.0
+def _assignment_penalty_levels(n_slots, max_abs_edge_cost, prioritize_coverage):
+    """Dummy penalties ``(P_slot, P_cov)`` derived from the costs, with no fixed constant.
+
+    With ``D`` the largest absolute edge cost and ``n`` the slot rows, ``P_slot = (n + 1) D``
+    exceeds any difference in real cost (at most ``n D``), so filling one more slot always
+    wins; ``P_cov = n P_slot + (n + 1) D`` exceeds ``P_slot`` by more than any change in the
+    other slots' penalties and real cost, so covering one more unit always wins. The margin is
+    ``D`` itself, so the levels scale with the costs. When every cost is zero any positive
+    penalty orders the solutions, and ``D = 1`` is used. Without coverage priority both levels
+    equal ``P_slot`` (filled slots first, then real cost).
+    """
+    if n_slots <= 0:
+        return 0.0, 0.0
+    unit = float(max_abs_edge_cost) or 1.0
+    extra_slot_penalty = (float(n_slots) + 1.0) * unit
+    if not prioritize_coverage:
+        return extra_slot_penalty, extra_slot_penalty
+    coverage_penalty = float(n_slots) * extra_slot_penalty + (float(n_slots) + 1.0) * unit
     return extra_slot_penalty, coverage_penalty
 
 
@@ -229,8 +235,7 @@ def _solve_float_sparse(rows, cols, costs, demands, coverage, valid_indices,
         diagnostics.update(requested_solver=diagnostics.get('solver'), solver='scipy_sparse',
                            solver_fallback_reason=reason, cost_arithmetic='float64',
                            exact_arithmetic_exceeded_memory_budget=True, float_weight_shift=shift,
-                           unmatched_slot_penalty=extra_penalty, coverage_penalty=coverage_penalty,
-                           mcf_cost_scale=None)
+                           unmatched_slot_penalty=extra_penalty, coverage_penalty=coverage_penalty)
     return matches
 
 
@@ -339,7 +344,7 @@ def _solve_exact_cost_flow(rows, cols, costs, demands, coverage, valid_indices,
                            exact_distance_numerator=str(objective), exact_distance_denominator=str(denominator),
                            unmatched_slot_penalty=None, coverage_penalty=None,
                            exact_unmatched_penalty=str(extra_penalty),
-                           exact_coverage_penalty=str(coverage_penalty), mcf_cost_scale=None)
+                           exact_coverage_penalty=str(coverage_penalty))
     return matches
 
 
@@ -840,13 +845,12 @@ def solve_optimal_assignment_mcf(
     fuzzy_threshold_limit: Optional[float] = None,
     fuzzy_penalty: float = 0.0,
     demands=None,
-    cost_scale: float = 1_000_000.0,
-    unmatched_penalty: float = 1_000_000.0,
     coverage_priority=None,
     solver_diagnostics=None,
 ) -> Dict[int, List[int]]:
-    # OR-Tools min-cost flow. Precomputed costs use exact binary-scaled integers; other
-    # costs are multiplied by cost_scale and rounded to int64.
+    # OR-Tools min-cost flow on exact binary-scaled integer costs (every finite float is an
+    # integer over a power of two). Costs whose penalties would leave the safe int64 range are
+    # solved by the exact Python-integer flow instead.
     row_demands = _assignment_demands(len(candidate_lists), n_neighbors, demands)
     row_coverage_priority = _coverage_priority_mask(len(candidate_lists), coverage_priority)
 
@@ -866,8 +870,6 @@ def solve_optimal_assignment_mcf(
     ctrl_local_map = {orig: j for j, orig in enumerate(unique_candidates)}
 
     edges = []
-    max_cost = 0.0
-
 
     for i in range(n_exp):
         cands = candidate_lists[i]
@@ -893,8 +895,6 @@ def solve_optimal_assignment_mcf(
                 j_local = ctrl_local_map.get(ctrl_idx)
                 if j_local is not None:
                     edges.append((i, j_local, eff_cost))
-                    if eff_cost > max_cost:
-                        max_cost = eff_cost
         else:
             raise ValueError("Sparse MCF requires precomputed kneighbors distances.")
 
@@ -902,45 +902,26 @@ def solve_optimal_assignment_mcf(
         return {}
 
 
-    if not np.isfinite(cost_scale) or cost_scale <= 0:
-        raise ValueError("cost_scale must be finite and positive")
-    if not np.isfinite(unmatched_penalty) or unmatched_penalty <= 0:
-        raise ValueError("unmatched_penalty must be finite and positive")
-    scale = float(cost_scale)
     n_slots = int(row_demands.sum())
     edge_arr = np.array(edges)
     edge_i = edge_arr[:, 0].astype(np.int32)
     edge_j = edge_arr[:, 1].astype(np.int32)
-    if metric == "precomputed":
-        integers, denominator = _binary_integer_costs(edge_arr[:, 2])
-        span = n_slots * max(integers, default=0)
-        extra_penalty_int = span + 1
-        coverage_penalty_int = n_slots * extra_penalty_int + span + 1
-        bound = (n_exp + n_cand + 2) * (n_slots + 1) * max(extra_penalty_int, coverage_penalty_int)
-        if bound >= 2**60:
-            return _solve_exact_cost_flow(edge_i, edge_j, edge_arr[:, 2], row_demands,
-                row_coverage_priority, np.arange(n_exp), unique_candidates,
-                all_control_indices, solver_diagnostics, 'costs_exceed_safe_int64_flow_range')
-        edge_costs = np.asarray(integers, dtype=np.int64)
-        if solver_diagnostics is not None:
-            solver_diagnostics.update(cost_arithmetic='exact_binary_scaled_int64',
-                cost_unit_denominator=str(denominator), mcf_cost_scale=None,
-                unmatched_slot_penalty=None, coverage_penalty=None,
-                exact_unmatched_penalty=str(extra_penalty_int),
-                exact_coverage_penalty=str(coverage_penalty_int))
-    else:
-        extra_slot_penalty, coverage_penalty = _assignment_penalty_levels(
-            n_slots, max((abs(edge[2]) for edge in edges), default=0.0),
-            unmatched_penalty, prioritize_coverage=bool(row_coverage_priority.any()))
-        if solver_diagnostics is not None:
-            solver_diagnostics.update(unmatched_slot_penalty=extra_slot_penalty,
-                                      coverage_penalty=coverage_penalty)
-        max_penalty = max(extra_slot_penalty, coverage_penalty)
-        if max(max_cost, max_penalty) * scale >= np.iinfo(np.int64).max:
-            raise ValueError("scaled assignment costs exceed int64 capacity")
-        edge_costs = (edge_arr[:, 2] * scale).round().astype(np.int64)
-        extra_penalty_int = int(round(extra_slot_penalty * scale))
-        coverage_penalty_int = int(round(coverage_penalty * scale))
+    integers, denominator = _binary_integer_costs(edge_arr[:, 2])
+    span = n_slots * max(integers, default=0)
+    extra_penalty_int = span + 1
+    coverage_penalty_int = n_slots * extra_penalty_int + span + 1
+    bound = (n_exp + n_cand + 2) * (n_slots + 1) * max(extra_penalty_int, coverage_penalty_int)
+    if bound >= 2**60:
+        return _solve_exact_cost_flow(edge_i, edge_j, edge_arr[:, 2], row_demands,
+            row_coverage_priority, np.arange(n_exp), unique_candidates,
+            all_control_indices, solver_diagnostics, 'costs_exceed_safe_int64_flow_range')
+    edge_costs = np.asarray(integers, dtype=np.int64)
+    if solver_diagnostics is not None:
+        solver_diagnostics.update(cost_arithmetic='exact_binary_scaled_int64',
+            cost_unit_denominator=str(denominator),
+            unmatched_slot_penalty=None, coverage_penalty=None,
+            exact_unmatched_penalty=str(extra_penalty_int),
+            exact_coverage_penalty=str(coverage_penalty_int))
 
     source = 0
     sink = n_exp + n_cand + 1

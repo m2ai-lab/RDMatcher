@@ -4,7 +4,6 @@ try:   # In some environments OR-Tools aborts when loaded after pyarrow; load it
     HAVE_ORTOOLS = True
 except ImportError:
     HAVE_ORTOOLS = False
-import math
 
 import numpy as np
 import pytest
@@ -51,10 +50,7 @@ def test_component_solve_matches_full_assignment(solver, seed):
                         solver=solver, batch_size=4)
             found = objective(model, coverage)
             expected = full_reference(costs, ratio, np.inf, coverage)
-            if solver == 'mcf':   # integer-scaled costs; these costs are integers
-                assert found[:2] == expected[:2] and math.isclose(found[2], expected[2], abs_tol=1e-6)
-            else:
-                close(found, expected)
+            close(found, expected)
             assert model.assignment_diagnostics_['assignment_components'] >= 2
 
 

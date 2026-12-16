@@ -1,3 +1,4 @@
+import pytest
 from rdmatcher import MatchingOptions, ExecutionOptions
 import numpy as np
 from rdmatcher.candidate_graph import candidate_graph_from_prefilter
@@ -88,12 +89,41 @@ def test_public_api_exports_graph_and_accepts_sparse_solver():
     matched = solver_matcher.rare_matching(threshold=1.0, n_neighbors=1)
     assert matched['n_matches'].sum() == 2
 
-def test_rare_matching_exposes_coverage_priority_as_opt_in():
+def test_rare_matching_prioritizes_coverage_by_default():
     import pandas as pd
     from rdmatcher import RDMatcher
     population = pd.DataFrame({'patient_id': ['case-a', 'case-b', 'control-a', 'control-b'], 'exposure': [1, 1, 0, 0], 'x': [0.0, 1.0, 0.0, 0.1]})
     options = dict(threshold=0.95, n_neighbors=2, distance_metric='euclidean')
-    penalized = RDMatcher(population, 'patient_id', 'exposure', ['x'], []).rare_matching(**options)
-    prioritized = RDMatcher(population, 'patient_id', 'exposure', ['x'], []).rare_matching(**options, matching=MatchingOptions(prioritize_coverage=True))
+    prioritized = RDMatcher(population, 'patient_id', 'exposure', ['x'], []).rare_matching(**options)
+    penalized = RDMatcher(population, 'patient_id', 'exposure', ['x'], []).rare_matching(**options, matching=MatchingOptions(prioritize_coverage=False))
     assert int((penalized.loc[penalized['exposure'] == 1, 'n_matches'] > 0).sum()) == 1
     assert int((prioritized.loc[prioritized['exposure'] == 1, 'n_matches'] > 0).sum()) == 2
+
+
+@pytest.mark.parametrize('n_slots', [1, 7, 1000, 10**6])
+@pytest.mark.parametrize('coverage', [False, True])
+def test_penalty_levels_derive_from_costs(n_slots, coverage):
+    from rdmatcher.matching import _assignment_penalty_levels
+    for cost in (2.0**-60, 0.37, 1.0, 3e7, 2.0**80):
+        slot, cov = _assignment_penalty_levels(n_slots, cost, coverage)
+        assert slot > n_slots * cost                      # one more filled slot always wins
+        if coverage:
+            assert cov - n_slots * slot > n_slots * cost  # one more covered unit always wins
+        else:
+            assert cov == slot
+        # No fixed constant: the levels scale exactly with the costs.
+        assert _assignment_penalty_levels(n_slots, 4 * cost, coverage) == (4 * slot, 4 * cov)
+    assert min(_assignment_penalty_levels(n_slots, 0.0, coverage)) > 0
+
+
+@pytest.mark.parametrize('coverage', [False, True])
+def test_float_fallback_fills_slots_whatever_the_cost_scale(coverage):
+    # The float64 fallback must fill every slot it can, however large the distances.
+    from rdmatcher.matching import _solve_float_sparse
+    for cost in (0.25, 3e7, 2.0**70):
+        rows, cols = np.array([0, 1, 1]), np.array([0, 0, 1])
+        diagnostics = {}
+        matches = _solve_float_sparse(rows, cols, np.array([cost, cost / 2, 3 * cost]), np.array([1, 1]),
+                                      np.array([coverage, coverage]), np.array([0, 1]), np.array([0, 1]),
+                                      np.array([10, 11]), diagnostics, 'test')
+        assert matches == {0: [10], 1: [11]}

@@ -421,7 +421,7 @@ class Matcher:
               batch_size=10, enable_incremental_counts=True,
               log_matching_summary=False,
               solver=None, return_candidate_graph=False,
-              prioritize_coverage=False,
+              prioritize_coverage=True,
               **kwargs) -> Union[pd.DataFrame, CandidateGraph]:
         """Match exposed subjects to controls.
 
@@ -434,10 +434,11 @@ class Matcher:
             Run the global optimal assignment phase.
         competitive_match : bool, default=False
             Run greedy competitive allocation before the global phase.
-        prioritize_coverage : bool, default=False
+        prioritize_coverage : bool, default=True
             Maximize the number of cases that receive at least one control before
-            filling further slots and minimizing distance. Otherwise unfilled slots
-            are penalized equally. With ratios above one this can trade extra
+            filling further slots and minimizing distance. With False, the number of
+            filled slots is maximized first and distance second, without regard to
+            which cases receive them. With ratios above one this can trade extra
             controls for covered cases against first matches for others, so unless
             every case is covered, effect estimates target the covered subset.
         replacement : bool, default=False
@@ -538,8 +539,6 @@ class Matcher:
             "cases_failing_preservation_condition": int(sum(not value for value in preservation_condition)),
             "competitive_enabled": bool(competitive_match),
             "solver": selected_solver,
-            "unmatched_slot_penalty": 1_000_000.0,
-            "mcf_cost_scale": float(kwargs.get("mcf_cost_scale", 1_000_000.0)) if selected_solver == "mcf" else None,
         }
         import hashlib
         digest = hashlib.sha256()
@@ -646,8 +645,7 @@ class Matcher:
                         solver_diagnostics=diagnostics,
                     )
                     if selected_solver == "mcf":
-                        return solve_optimal_assignment_mcf(
-                            **arguments, cost_scale=kwargs.get("mcf_cost_scale", 1_000_000.0))
+                        return solve_optimal_assignment_mcf(**arguments)
                     certified = self.distance_metric == 'precomputed' and not competitive_match
                     if selected_solver == "scipy_sparse":
                         return solve_optimal_assignment_scipy_sparse(

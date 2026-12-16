@@ -28,7 +28,7 @@ class MatchingOptions:
     """Eligibility, distance weights and assignment priorities."""
 
     method: Literal['multi', 'propensity'] = 'multi'
-    prioritize_coverage: bool = False
+    prioritize_coverage: bool = True
     gower_weights: Mapping[str, Any] | None = None
     propensity_col: str = 'propensity_logit'
     propensity_caliper: float | None = None

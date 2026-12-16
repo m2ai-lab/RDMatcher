@@ -194,16 +194,20 @@ independent of allocation mode.
 
 ### Coverage versus unmatched-slot penalties
 
-`MatchingOptions(prioritize_coverage=False)` is the software default. It solves an assignment objective
-combining distances and unmatched-slot penalties; the base unmatched penalty is
-1,000,000. Filling a slot reduces this penalty and adds the assigned edge's distance.
-The relative scale of the penalty and edge costs determines the resulting priority.
-
-`prioritize_coverage=True` constructs penalties for the following ordered objectives:
+`MatchingOptions(prioritize_coverage=True)` is the software default. It constructs penalties for
+the following ordered objectives:
 
 1. maximize cases receiving at least one control;
 2. maximize the total number of filled control slots;
 3. minimize distance among assignments satisfying those priorities.
+
+`prioritize_coverage=False` drops the first priority: it maximizes filled slots, then minimizes
+distance, without regard to which cases receive the slots.
+
+The penalties are derived from the costs of each solve, never fixed constants. With `D` the
+largest edge cost and `n` the slots of the solve, an unfilled slot costs `(n + 1) D`, which exceeds
+any possible difference in total distance, and an uncovered case costs a further margin above `n`
+unfilled slots. Exact-integer paths use the same construction in integer units.
 
 In Hybrid, already covered cases and used controls are taken as fixed when the residual
 objective is constructed. At ratios greater than one, giving a first control to an
@@ -429,7 +433,7 @@ The following table lists every field and its default value.
 | Field | Default | Meaning |
 | --- | --- | --- |
 | `method` | `"multi"` | Match on covariates; `"propensity"` instead uses raw logit differences. |
-| `prioritize_coverage` | `False` | Enable covered-case, filled-slot, distance priorities. |
+| `prioritize_coverage` | `True` | Covered-case, filled-slot, distance priorities (False: filled-slot, distance). |
 | `gower_weights` | `None` | Mapping from original matching-feature names to weights; omitted features use 1. |
 | `propensity_col` | `"propensity_logit"` | Logit column used by propensity-only or PS-restricted matching. |
 | `propensity_caliper` | `None` | In propensity-only mode, replace `threshold` by this multiplier × full-cohort sample SD of logits. |
@@ -1114,11 +1118,11 @@ cannot repair numerical loss in a solver. Compare objectives on the original dis
 when investigating small differences. Different pair sets are equivalent when they
 satisfy the same assignment priorities and have equal original-distance cost.
 
-The MCF backend uses integer cost scaling (recorded as `mcf_cost_scale` in
-diagnostics, with a default of 1,000,000). Costs that round to the same integer are
-indistinguishable to that solver. The current high-level execution options do not expose
-a cost-scale parameter. Dense assignment avoids that integerization, but also has finite
-precision and stores a dense residual matrix. Check cross-solver objectives using the
+The MCF backend converts every cost exactly to an integer over a common power-of-two
+denominator (recorded as `cost_unit_denominator`); when the resulting penalties would leave
+the safe int64 range it solves the exact Python-integer flow instead. No cost is rounded.
+Dense assignment uses floating-point costs, has finite precision and stores a dense residual
+matrix. Check cross-solver objectives using the
 original distances; eligibility thresholds and candidate certificates describe the
 graph, while numerical precision is determined by the solver.
 
