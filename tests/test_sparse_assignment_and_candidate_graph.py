@@ -100,22 +100,6 @@ def test_rare_matching_prioritizes_coverage_by_default():
     assert int((prioritized.loc[prioritized['exposure'] == 1, 'n_matches'] > 0).sum()) == 2
 
 
-@pytest.mark.parametrize('n_slots', [1, 7, 1000, 10**6])
-@pytest.mark.parametrize('coverage', [False, True])
-def test_penalty_levels_derive_from_costs(n_slots, coverage):
-    from rdmatcher.matching import _assignment_penalty_levels
-    for cost in (2.0**-60, 0.37, 1.0, 3e7, 2.0**80):
-        slot, cov = _assignment_penalty_levels(n_slots, cost, coverage)
-        assert slot > n_slots * cost                      # one more filled slot always wins
-        if coverage:
-            assert cov - n_slots * slot > n_slots * cost  # one more covered unit always wins
-        else:
-            assert cov == slot
-        # No fixed constant: the levels scale exactly with the costs.
-        assert _assignment_penalty_levels(n_slots, 4 * cost, coverage) == (4 * slot, 4 * cov)
-    assert min(_assignment_penalty_levels(n_slots, 0.0, coverage)) > 0
-
-
 @pytest.mark.parametrize('coverage', [False, True])
 def test_float_fallback_fills_slots_whatever_the_cost_scale(coverage):
     # The float64 fallback must fill every slot it can, however large the distances.

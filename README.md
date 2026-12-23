@@ -192,10 +192,10 @@ therefore depend on the competitive phase as well as the reduced graph. Without
 competitive commitments, Hybrid follows the Optimal allocation path. Solver choice is
 independent of allocation mode.
 
-### Coverage versus unmatched-slot penalties
+### Coverage and filled-slot priorities
 
-`MatchingOptions(prioritize_coverage=True)` is the software default. It constructs penalties for
-the following ordered objectives:
+`MatchingOptions(prioritize_coverage=True)` is the software default. The assignment
+optimizes, in this order:
 
 1. maximize cases receiving at least one control;
 2. maximize the total number of filled control slots;
@@ -204,10 +204,14 @@ the following ordered objectives:
 `prioritize_coverage=False` drops the first priority: it maximizes filled slots, then minimizes
 distance, without regard to which cases receive the slots.
 
-The penalties are derived from the costs of each solve, never fixed constants. With `D` the
-largest edge cost and `n` the slots of the solve, an unfilled slot costs `(n + 1) D`, which exceeds
-any possible difference in total distance, and an uncovered case costs a further margin above `n`
-unfilled slots. Exact-integer paths use the same construction in integer units.
+The priorities are enforced exactly, without penalty costs. Maximum bipartite matchings
+(integer arithmetic) settle the two counts. If every slot can be filled, one assignment that
+fills every slot is solved. Otherwise the matchings identify the controls that every optimum
+must give to cases that compete for too few controls, and those parts are solved as
+assignments that use every such control and the first slot of every case that must be covered.
+Every solve therefore compares only distances; a count can never be traded for distance, at any
+cost scale. `assignment_diagnostics_['lexicographic_assignment']` records the requested and
+filled slots, the covered priority cases and the sizes of these parts.
 
 In Hybrid, already covered cases and used controls are taken as fixed when the residual
 objective is constructed. At ratios greater than one, giving a first control to an
@@ -238,7 +242,14 @@ The exact backends (Euclidean, cosine, Mahalanobis and Gower; see
 [NeighborSearchOptions](#neighborsearchoptions)) return canonical prefixes: controls are
 ordered by their float32 distance, then by control position. Ties at a prefix boundary are
 therefore resolved the same way by every backend, and the retained graph, the assignment and
-the certificate do not depend on which backend ran. These backends grow a prefix eightfold
+the certificate do not depend on which backend ran.
+
+Control and case positions follow the patient ID: `RDMatcher` orders cases and controls by
+`patient_id_col` before any other step (input that is already in ID order is only copied).
+Every later step is a deterministic function of that order, so equal distances are always
+resolved by patient ID and the matched pairs do not depend on the row order of the input.
+Patient IDs must therefore be unique and mutually comparable (for example all integers or all
+strings). These backends grow a prefix eightfold
 per refill.
 
 Other neighbor models (Manhattan, the Mahalanobis `cdist` backend, brute-force cosine and
@@ -1085,8 +1096,8 @@ Choose a global backend in `ExecutionOptions`, independently of Optimal/Hybrid:
 
 | `solver` | Representation | Dependency / trade-off |
 | --- | --- | --- |
-| `"scipy_sparse"` | Sparse minimum-weight bipartite assignment with dummy slots. | Default, supplied by SciPy; retains sparse structure. |
-| `"hungarian"` | Dense assignment matrix with ineligible/dummy costs. | Supplied by SciPy; memory scales with the dense residual matrix. |
+| `"scipy_sparse"` | Sparse minimum-weight bipartite assignments (LAPJVsp). | Default, supplied by SciPy; retains sparse structure. |
+| `"hungarian"` | Dense assignment matrices with ineligible costs. | Supplied by SciPy; memory scales with the dense residual matrix. |
 | `"mcf"` | Min-cost-flow network with integerized costs. | Optional OR-Tools; inspect numerical scaling and rounding. |
 
 ```python
@@ -1112,8 +1123,9 @@ optional MCF solver after installing the `mcf` extra; it is not needed
 to import or run the default solver.
 
 The sparse path uses a positive cost shift so true zero-cost edges remain represented.
-The solver compares shifted floating-point costs. Original costs that become equal after
-shifting are indistinguishable to the solver. A candidate preservation certificate
+The shifted weights are exact: the shift is verified exactly in floating point, or the costs are
+converted to exact binary integers. Distinct original costs therefore stay distinct, except on the
+float64 fallback used when the exact form would exceed the memory budget. A candidate preservation certificate
 cannot repair numerical loss in a solver. Compare objectives on the original distances
 when investigating small differences. Different pair sets are equivalent when they
 satisfy the same assignment priorities and have equal original-distance cost.
@@ -1269,7 +1281,7 @@ numerical scales for each application in addition to running the package tests.
 | [_candidate_retrieval.py](src/rdmatcher/_candidate_retrieval.py), [_general_retrieval.py](src/rdmatcher/_general_retrieval.py) | Demand-loaded prefixes and candidate expansion. |
 | [mahalanobis.py](src/rdmatcher/mahalanobis.py) | Covariance, whitening and lower-level Mahalanobis search. |
 | [_cosine_neighbors.py](src/rdmatcher/_cosine_neighbors.py) | Normalization reuse and cosine search. |
-| [matching.py](src/rdmatcher/matching.py) | Assignment solvers, penalties and balance summaries. |
+| [matching.py](src/rdmatcher/matching.py) | Assignment solvers, exact priorities and balance summaries. |
 | [candidate_graph.py](src/rdmatcher/candidate_graph.py) | CSR export and ID mappings. |
 | [processing.py](src/rdmatcher/processing.py), [feature_map.py](src/rdmatcher/feature_map.py) | Transformations and feature-name mapping. |
 | [train.py](src/rdmatcher/train.py), [formula.py](src/rdmatcher/formula.py) | Score fitting, strategies, formula expansion and metadata. |
@@ -1337,8 +1349,8 @@ neighborhoods at twice the width. In precomputed mode, `propensity_caliper` also
 requests this mask (and takes precedence over `ps_caliper` if both are set).
 Missing/nonfinite scores raise an error; matching does not fit a propensity
 model automatically. Calipers and the distance threshold restrict eligibility
-before ranking; costs remain the supplied distances. Ties use the population's
-control positions. Retrieval starts with exact minimum selection, widens only
+before ranking; costs remain the supplied distances. Ties use the control
+positions in patient-ID order. Retrieval starts with exact minimum selection, widens only
 when a case needs more candidates, resolves cutoff ties by control position,
 and sorts only the retained prefix. `ExecutionOptions(n_jobs=...)` parallelizes
 independent matrix rows with a bounded worker pool. Each call builds fresh
@@ -1391,18 +1403,16 @@ propensity exclusions. Different optimal pairs can exist when costs tie.
 optimality guarantee.
 
 Precomputed costs use exact binary integer scaling, without decimal quantization.
-Complete Optimal assignments can use compiled SciPy with exactly represented
-integer input weights; an independent exact check validates its result, including
-any effects of floating-point solver arithmetic. Unverified internal calls retain
-a conservative arithmetic-range guard. Incomplete assignments and costs outside
-the supported input-weight range use an arbitrary-integer
-min-cost-flow fallback, so tiny cost differences are not swallowed by large dummy
-penalties. Precomputed MCF also uses exact binary scaling and falls back if its
+Optimal assignments use compiled SciPy with exactly represented integer input
+weights; an independent exact check validates its result, including any effects of
+floating-point solver arithmetic. Unverified internal calls retain a conservative
+arithmetic-range guard. Costs outside the supported input-weight range use an
+arbitrary-integer min-cost-flow fallback. Precomputed MCF also uses exact binary scaling and falls back if its
 integer range is insufficient; the fixed MCF scale applies to feature-computed
 matching. Fallbacks are recorded in `assignment_diagnostics_`, including exact
 objective numerator/denominator where applicable. The exact fallback has a 128 MiB
 estimated graph-memory budget. Larger problems are solved by SciPy on the float64
-costs as supplied; `assignment_diagnostics_` then reports `cost_arithmetic='float64'`
+costs as supplied (the coverage and slot counts remain exact); `assignment_diagnostics_` then reports `cost_arithmetic='float64'`
 and `exact_arithmetic_exceeded_memory_budget=True`.
 
 Every returned precomputed Optimal assignment also passes an independent exact

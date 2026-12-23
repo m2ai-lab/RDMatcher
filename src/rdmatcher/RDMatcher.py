@@ -197,14 +197,37 @@ class RDMatcher:
         )
 
 
+    def _order_by_patient_id(self, rows):
+        """Copy of ``rows`` in patient-ID order.
+
+        Every later step is a deterministic function of the row order, and equal distances
+        are broken by row position (candidate retrieval, component split, solver input), so
+        ordering by the patient ID makes the matched pairs independent of the input row
+        order. Already ordered input is only copied.
+        """
+        ids = rows[self.patient_id_col]
+        if ids.isnull().any():
+            raise ValueError("Missing patient IDs found in the combined dataset.")
+        try:
+            if ids.is_monotonic_increasing:
+                return rows.copy()
+            order = np.argsort(ids.to_numpy(), kind='stable')
+        except TypeError as error:
+            raise ValueError("Patient IDs must be mutually comparable (for example all numbers "
+                             "or all strings) so that ties are broken by patient ID.") from error
+        return rows.iloc[order].copy()
+
     def _validate_inputs_and_combine(self):
 
         if not isinstance(self.pop_df, pd.DataFrame):
             raise ValueError("pop_df should be a pandas DataFrame.")
+        for col in [self.exposure_status, self.patient_id_col]:
+            if col not in self.pop_df.columns:
+                raise ValueError(f"{col} is missing in control_pop or exposure_pop.")
 
-        self.control_pop = self.pop_df[self.pop_df[self.exposure_status] == 0].copy()
+        self.control_pop = self._order_by_patient_id(self.pop_df[self.pop_df[self.exposure_status] == 0])
         self.logger.info(f"Control population size: {len(self.control_pop)}")
-        self.exposure_pop = self.pop_df[self.pop_df[self.exposure_status] == 1].copy()
+        self.exposure_pop = self._order_by_patient_id(self.pop_df[self.pop_df[self.exposure_status] == 1])
         self.logger.info(f"Exposure population size: {len(self.exposure_pop)}")
 
         if self.features_log:

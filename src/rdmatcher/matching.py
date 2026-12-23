@@ -2,9 +2,9 @@ import numpy as np
 import pandas as pd
 from scipy.optimize import linear_sum_assignment
 from scipy.spatial.distance import cdist
-from scipy.sparse import coo_matrix, csr_matrix
-from scipy.sparse.csgraph import (connected_components, min_weight_full_bipartite_matching,
-                                  maximum_bipartite_matching)
+from scipy.sparse import bmat, csr_matrix
+from scipy.sparse.csgraph import (breadth_first_order, connected_components,
+                                  min_weight_full_bipartite_matching, maximum_bipartite_matching)
 from collections import Counter
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from fractions import Fraction
@@ -115,33 +115,12 @@ def _coverage_priority_mask(n_rows, coverage_priority=None):
     return values
 
 
-def _assignment_penalty_levels(n_slots, max_abs_edge_cost, prioritize_coverage):
-    """Dummy penalties ``(P_slot, P_cov)`` derived from the costs, with no fixed constant.
-
-    With ``D`` the largest absolute edge cost and ``n`` the slot rows, ``P_slot = (n + 1) D``
-    exceeds any difference in real cost (at most ``n D``), so filling one more slot always
-    wins; ``P_cov = n P_slot + (n + 1) D`` exceeds ``P_slot`` by more than any change in the
-    other slots' penalties and real cost, so covering one more unit always wins. The margin is
-    ``D`` itself, so the levels scale with the costs. When every cost is zero any positive
-    penalty orders the solutions, and ``D = 1`` is used. Without coverage priority both levels
-    equal ``P_slot`` (filled slots first, then real cost).
-    """
-    if n_slots <= 0:
-        return 0.0, 0.0
-    unit = float(max_abs_edge_cost) or 1.0
-    extra_slot_penalty = (float(n_slots) + 1.0) * unit
-    if not prioritize_coverage:
-        return extra_slot_penalty, extra_slot_penalty
-    coverage_penalty = float(n_slots) * extra_slot_penalty + (float(n_slots) + 1.0) * unit
-    return extra_slot_penalty, coverage_penalty
-
-
 def _exact_sparse_weight_shift(costs):
     """Return nonzero weights only when adding one is exact for every edge.
 
     TwoSum's residual detects rounding that a subtract-and-compare round trip
     misses for large values. A constant exact shift preserves the objective
-    because the augmented graph assigns every slot to a real or dummy edge.
+    because every solve matches each row of its graph exactly once.
     """
     values = np.asarray(costs, dtype=np.float64)
     with np.errstate(over='ignore', invalid='ignore'):
@@ -151,17 +130,6 @@ def _exact_sparse_weight_shift(costs):
     if not np.isfinite(shifted).all() or np.any(residual != 0):
         return None
     return shifted
-
-
-def _has_complete_assignment(n_rows, n_controls, rows, cols, demands):
-    if sum(int(value) for value in demands) > n_controls:
-        return False
-    structure = csr_matrix((np.ones(len(rows)), (rows, cols)), shape=(n_rows, n_controls))
-    degrees = np.diff(structure.indptr)
-    if sum(int(d) * int(q) for d, q in zip(degrees, demands)) >= np.iinfo(np.int32).max:
-        raise ValueError('Expanded assignment graph exceeds the SciPy int32 edge-index range')
-    slots = structure[np.repeat(np.arange(n_rows), demands)]
-    return bool(np.all(maximum_bipartite_matching(slots, perm_type='column') >= 0))
 
 
 def _binary_integer_costs(costs):
@@ -187,56 +155,247 @@ def _scipy_integer_weights(costs, slots, shift, *, certified_proposal=False):
     return np.asarray([v + shift for v in integers], dtype=np.float64), denominator
 
 
+def _full_assignment_sparse(graph):
+    """Column of each row in a minimum-weight assignment that matches every row.
+
+    ``graph`` has at most as many rows as columns and strictly positive weights (SciPy
+    treats a stored zero as a missing edge); the callers guarantee that such an
+    assignment exists.
+    """
+    rows, cols = min_weight_full_bipartite_matching(graph)
+    result = np.empty(graph.shape[0], dtype=np.int64)
+    result[rows] = cols
+    return result
+
+
+def _full_assignment_dense(graph):
+    """Dense Hungarian counterpart of :func:`_full_assignment_sparse`."""
+    matrix = np.full(graph.shape, np.inf)
+    entries = graph.tocoo()
+    matrix[entries.row, entries.col] = entries.data
+    rows, cols = linear_sum_assignment(matrix)
+    result = np.empty(graph.shape[0], dtype=np.int64)
+    result[rows] = cols
+    return result
+
+
+def _alternating_reach(graph, row_match):
+    """Rows and columns reachable from unmatched rows along alternating paths.
+
+    ``row_match`` is a maximum matching (column per row, ``-1`` if unmatched). The
+    reached rows are exactly the rows that some maximum matching leaves unmatched, the
+    reached columns are their neighbours, and every maximum matching matches each
+    reached column to a reached row and each unreached row to an unreached column
+    (Dulmage-Mendelsohn decomposition).
+    """
+    n_rows, n_cols = graph.shape
+    matched = np.flatnonzero(row_match >= 0)
+    unmatched = np.flatnonzero(row_match < 0)
+    source = n_rows + n_cols
+    tails = np.concatenate((np.full(len(unmatched), source),
+                            np.repeat(np.arange(n_rows), np.diff(graph.indptr)),
+                            n_rows + row_match[matched]))
+    heads = np.concatenate((unmatched, n_rows + graph.indices, matched))
+    walk = csr_matrix((np.ones(len(tails), dtype=np.int8), (tails, heads)), shape=(source + 1, source + 1))
+    reached = np.zeros(source + 1, dtype=bool)
+    reached[breadth_first_order(walk, source, directed=True, return_predecessors=False)] = True
+    return reached[:n_rows], reached[n_rows:source]
+
+
+def _covering_assignment(graph, forced_rows, full_assignment):
+    """Row of each column in a minimum-weight matching that covers every column and every forced row.
+
+    Doubling construction: one copy assigns columns to rows, a mirrored copy assigns rows
+    to columns, and each optional row may instead be paired with its own mirror. A
+    perfect matching of the doubled graph is a pair of matchings that both cover all
+    columns and forced rows and leave the same optional rows unmatched; their number is
+    fixed (rows minus columns), so the loops add a constant and the optimum is twice the
+    covering optimum, attained by each copy. Any positive loop weight is exact; the largest
+    edge weight is used because loops cheaper than real edges make the shortest-augmenting-path
+    solver take and then undo many loops (orders of magnitude slower on large cores).
+    """
+    n_rows, n_cols = graph.shape
+    optional = np.flatnonzero(~forced_rows)
+    loops = csr_matrix((np.full(len(optional), graph.data.max()), (optional, optional)), shape=(n_rows, n_rows))
+    doubled = bmat([[graph.T, None], [loops, graph]], format='csr')
+    return full_assignment(doubled)[:n_cols]
+
+
+def _lexicographic_slots(graph, slot_row, first_slot, priority, full_assignment, diagnostics=None):
+    """Control of each slot (``-1`` if unfilled) in an exact coverage-first optimum.
+
+    ``graph`` has one row per requested slot (slot rows of a case repeat its edges) and
+    strictly positive weights that order full assignments as the costs do. The optimum
+    maximizes the cases in ``priority`` with at least one control, then the filled slots,
+    then minimizes total cost. The counts are settled by exact maximum matchings and the
+    cost by minimum-weight assignments that each match every row of their graph, so no
+    weight ever trades a count for cost:
+
+    1. If every slot can be filled, one full assignment of the slot graph is optimal.
+    2. Otherwise, a maximum matching of the priority cases' first slots finds the cases
+       that some maximum coverage leaves uncovered and the controls they share; every
+       optimum gives each of these controls to a distinct such case and nothing else to
+       those cases, so these controls are assigned to those cases on their own.
+    3. On the rest, every priority case is covered in every optimum, and every optimum
+       fills a maximum number of slots. A maximum matching splits the rest into slots that
+       every maximum matching fills, assigned in full, and a core of slots that share
+       fewer controls than slots; there every control is used, and so is the first slot of
+       every priority case (:func:`_covering_assignment`).
+
+    Supplementary Section S2 gives the proof.
+    """
+    n_slots, n_controls = graph.shape
+    assigned = np.full(n_slots, -1, dtype=np.int64)
+    matching = maximum_bipartite_matching(graph, perm_type='column')
+    stages = dict(requested_slots=int(n_slots), filled_slots=int(np.count_nonzero(matching >= 0)),
+                  priority_cases=int(len(priority)))
+    if diagnostics is not None:
+        diagnostics['lexicographic_assignment'] = stages
+    if stages['filled_slots'] == n_slots:
+        stages.update(covered_priority_cases=int(len(priority)), structure='complete')
+        assigned[:] = full_assignment(graph)
+        return assigned
+
+    slots, controls = np.arange(n_slots), np.arange(n_controls)
+    stages['covered_priority_cases'] = int(len(priority))
+    if len(priority):
+        firsts = first_slot[priority]
+        first_graph = graph[firsts]
+        first_match = maximum_bipartite_matching(first_graph, perm_type='column')
+        stages['covered_priority_cases'] = int(np.count_nonzero(first_match >= 0))
+        if stages['covered_priority_cases'] < len(priority):
+            open_rows, open_cols = _alternating_reach(first_graph, first_match)
+            shared = np.flatnonzero(open_cols)
+            if len(shared):
+                chosen = full_assignment(first_graph[open_rows][:, shared].T.tocsr())
+                assigned[firsts[open_rows][chosen]] = shared
+            stages.update(coverage_core_cases=int(np.count_nonzero(open_rows)),
+                          coverage_core_controls=int(len(shared)))
+            keep = ~np.isin(slot_row, slot_row[firsts[open_rows]])
+            slots, controls = slots[keep], controls[~open_cols]
+            graph = graph[slots][:, controls]
+            matching = maximum_bipartite_matching(graph, perm_type='column')
+
+    if np.all(matching >= 0):
+        stages['structure'] = 'coverage_core'
+        if len(slots):
+            assigned[slots] = controls[full_assignment(graph)]
+        return assigned
+    open_rows, open_cols = _alternating_reach(graph, matching)
+    if not open_rows.all():
+        assigned[slots[~open_rows]] = controls[~open_cols][full_assignment(graph[~open_rows][:, ~open_cols])]
+    core = graph[open_rows][:, open_cols]
+    core_slots, core_controls = slots[open_rows], controls[open_cols]
+    forced = np.isin(core_slots, first_slot[priority])
+    stages.update(fill_core_slots=int(len(core_slots)), fill_core_controls=int(len(core_controls)),
+                  fill_core_forced_slots=int(np.count_nonzero(forced)))
+    stages['structure'] = 'fill_core' if 'coverage_core_cases' not in stages else 'coverage_and_fill_core'
+    if len(core_controls):
+        chosen = (_covering_assignment(core, forced, full_assignment) if forced.any()
+                  else full_assignment(core.T.tocsr()))
+        assigned[core_slots[chosen]] = core_controls
+    return assigned
+
+
+def _slot_graph(rows, cols, weights, demands, n_controls):
+    """Slot-expanded CSR graph: one row per requested slot, repeating its case's edges.
+
+    A case can fill no more slots than it has edges, so its demand is capped at its number
+    of edges; this changes no count and no cost. ``rows`` must be nondecreasing. Returns the
+    graph, the case of each slot and the first slot of each case.
+    """
+    counts = np.bincount(rows, minlength=len(demands)).astype(np.int64)
+    demands = np.minimum(np.asarray(demands, dtype=np.int64), counts)
+    slot_row = np.repeat(np.arange(len(demands)), demands)
+    sizes = counts[slot_row]
+    indptr = np.r_[0, np.cumsum(sizes)]
+    if max(int(indptr[-1]), n_controls, len(slot_row)) >= np.iinfo(np.int32).max:
+        raise ValueError('Expanded assignment graph exceeds the SciPy int32 edge-index range')
+    if np.array_equal(demands, np.ones(len(demands), dtype=np.int64)):
+        data, indices = weights, cols
+    else:
+        starts = np.r_[0, np.cumsum(counts)[:-1]]
+        gather = (np.repeat((starts[slot_row] - indptr[:-1]).astype(np.int32), sizes)
+                  + np.arange(int(indptr[-1]), dtype=np.int32))
+        data, indices = weights[gather], cols[gather]
+        del gather
+    graph = csr_matrix((data, np.asarray(indices, dtype=np.int32), indptr.astype(np.int32)),
+                       shape=(len(slot_row), n_controls))
+    first_slot = np.r_[0, np.cumsum(demands)[:-1]].astype(np.int64)
+    return graph, slot_row, first_slot
+
+
+def _positive_weights(costs, metric, solved_rows, certified_proposal=False):
+    """Strictly positive solver weights that order full assignments exactly as ``costs`` do.
+
+    Every solve matches each row of its graph exactly once, so adding one constant to
+    every edge adds the same amount to every feasible assignment. Computed distances that
+    are already positive are used as given; otherwise one is added when TwoSum shows the
+    addition is exact. Supplied distances, and computed ones where that addition would
+    round, are scaled to exact binary integers plus one. ``solved_rows`` bounds the rows
+    of any solve, which bounds the solver's intermediate sums. Returns
+    ``(weights, arithmetic, denominator)``, or ``None`` when no exact representation fits
+    float64 arithmetic.
+    """
+    costs = np.asarray(costs, dtype=np.float64)
+    if metric != 'precomputed':
+        if costs.min(initial=np.inf) > 0:
+            return costs, 'unshifted_positive_costs', None
+        # Bound temporary storage for the exact shift check on large graphs.
+        if all(_exact_sparse_weight_shift(costs[start:start + 1_000_000]) is not None
+               for start in range(0, len(costs), 1_000_000)):
+            return costs + 1, 'exact_sparse_weight_shift', None
+    weights, denominator = _scipy_integer_weights(
+        costs, solved_rows, shift=1, certified_proposal=metric == 'precomputed' and certified_proposal)
+    if weights is None:
+        return None
+    return weights, 'exact_binary_scaled_integers', denominator
+
+
+def _assign_edges(rows, cols, weights, demands, coverage, n_controls, full_assignment, diagnostics):
+    """Exact coverage-first assignment of an edge list; returns ``(case, control)`` arrays.
+
+    ``rows`` index cases ``0..len(demands)-1`` and must be nondecreasing; ``weights`` are
+    strictly positive (see :func:`_positive_weights`). Cases without edges stay unmatched.
+    """
+    demands = np.asarray(demands, dtype=np.int64)
+    graph, slot_row, first_slot = _slot_graph(rows, cols, weights, demands, n_controls)
+    with_edges = np.bincount(rows, minlength=len(demands)) > 0
+    priority = np.flatnonzero(np.asarray(coverage, dtype=bool) & (demands > 0) & with_edges)
+    assigned = _lexicographic_slots(graph, slot_row, first_slot, priority, full_assignment, diagnostics)
+    filled = np.flatnonzero(assigned >= 0)
+    return slot_row[filled], assigned[filled]
+
+
+def _matches_from_pairs(cases, controls, valid_indices, control_positions, all_control_indices):
+    matches = {}
+    for case, control in zip(cases.tolist(), controls.tolist()):
+        matches.setdefault(int(valid_indices[case]), []).append(
+            int(all_control_indices[control_positions[control]]))
+    return matches
+
+
 def _solve_float_sparse(rows, cols, costs, demands, coverage, valid_indices,
                         controls, all_control_indices, diagnostics, reason):
-    """Solve the dummy-augmented assignment with SciPy on the float64 costs as given.
+    """Exact-count assignment on the float64 costs as given.
 
-    Used when exact integer arithmetic does not fit its memory budget. Every slot gets
-    its own dummy column, so every slot is assigned; adding the same positive shift to
-    every weight therefore leaves the optimum unchanged while keeping zero costs as
-    stored edges. The result is optimal for the float64 weights SciPy receives.
+    Used when exact integer arithmetic does not fit its memory budget. The counts are
+    still exact (they come from maximum matchings); only the cost comparison uses the
+    float64 weights, shifted by the smallest positive cost so that zero costs remain
+    stored edges.
     """
     rows = np.asarray(rows, dtype=np.int64)
-    cols = np.asarray(cols, dtype=np.int64)
-    costs = np.asarray(costs, dtype=np.float64)
-    demands = np.asarray(demands, dtype=np.int64)
-    coverage = np.asarray(coverage, dtype=bool)
-    n_controls, n_slots = len(controls), int(demands.sum())
     order = np.argsort(rows, kind='stable')
-    rows, cols, costs = rows[order], cols[order], costs[order]
-    counts = np.bincount(rows, minlength=len(demands))
-    starts = np.r_[0, np.cumsum(counts)]
-    slot_row = np.repeat(np.arange(len(demands)), demands)
-    offsets = np.r_[0, np.cumsum(counts[slot_row] + 1)]
-    if max(int(offsets[-1]), n_controls + n_slots) >= np.iinfo(np.int32).max:
-        raise ValueError('Expanded assignment graph exceeds the SciPy int32 edge-index range')
-    extra_penalty, coverage_penalty = _assignment_penalty_levels(
-        n_slots, float(np.abs(costs).max(initial=0.0)), prioritize_coverage=bool(coverage.any()))
-    first_slot = np.r_[0, np.cumsum(demands)[:-1]]
-    indices = np.empty(int(offsets[-1]), dtype=np.int32)
-    weights = np.empty(len(indices), dtype=np.float64)
-    for slot, row in enumerate(slot_row):
-        begin, end = int(offsets[slot]), int(offsets[slot + 1]) - 1
-        indices[begin:end] = cols[starts[row]:starts[row + 1]]
-        weights[begin:end] = costs[starts[row]:starts[row + 1]]
-        indices[end] = n_controls + slot
-        weights[end] = coverage_penalty if coverage[row] and slot == first_slot[row] else extra_penalty
+    costs = np.asarray(costs, dtype=np.float64)[order]
     positive = costs[costs > 0]
     shift = float(positive.min()) if positive.size else 1.0
-    weights += shift
-    graph = csr_matrix((weights, indices, offsets.astype(np.int32)), shape=(n_slots, n_controls + n_slots))
-    slot_rows, selected_cols = min_weight_full_bipartite_matching(graph)
-    matches = {}
-    for slot, col in zip(slot_rows.tolist(), selected_cols.tolist()):
-        if col < n_controls:
-            matches.setdefault(int(valid_indices[slot_row[slot]]), []).append(
-                int(all_control_indices[controls[col]]))
+    cases, chosen = _assign_edges(rows[order], np.asarray(cols, dtype=np.int64)[order], costs + shift,
+                                  demands, coverage, len(controls), _full_assignment_sparse, diagnostics)
     if diagnostics is not None:
         diagnostics.update(requested_solver=diagnostics.get('solver'), solver='scipy_sparse',
                            solver_fallback_reason=reason, cost_arithmetic='float64',
-                           exact_arithmetic_exceeded_memory_budget=True, float_weight_shift=shift,
-                           unmatched_slot_penalty=extra_penalty, coverage_penalty=coverage_penalty)
-    return matches
+                           exact_arithmetic_exceeded_memory_budget=True, float_weight_shift=shift)
+    return _matches_from_pairs(cases, chosen, valid_indices, controls, all_control_indices)
 
 
 def _solve_exact_cost_flow(rows, cols, costs, demands, coverage, valid_indices,
@@ -342,7 +501,6 @@ def _solve_exact_cost_flow(rows, cols, costs, demands, coverage, valid_indices,
         diagnostics.update(requested_solver=diagnostics.get('solver'), solver='exact_integer',
                            solver_fallback_reason=reason, cost_arithmetic='exact_binary_integer',
                            exact_distance_numerator=str(objective), exact_distance_denominator=str(denominator),
-                           unmatched_slot_penalty=None, coverage_penalty=None,
                            exact_unmatched_penalty=str(extra_penalty),
                            exact_coverage_penalty=str(coverage_penalty))
     return matches
@@ -473,78 +631,31 @@ def solve_optimal_assignment(
     if not rows:
         return {}
 
-
     active_demands = row_demands[valid_indices]
-    final_h = int(active_demands.sum())
-    complete_precomputed = (metric == "precomputed" and _has_complete_assignment(
-        n_exp, n_cand, rows, cols, active_demands))
-    if metric == "precomputed" and not complete_precomputed:
+    rows = np.asarray(rows, dtype=np.int64)
+    cols = np.asarray(cols, dtype=np.int64)
+    data = np.asarray(data, dtype=np.float64)
+    n_slots = int(active_demands.sum())
+    positive = _positive_weights(data, metric, n_slots + n_cand, _certified_proposal)
+    if positive is None:
         return _solve_exact_cost_flow(rows, cols, data, active_demands,
             active_coverage_priority, valid_indices, unique_candidates,
-            all_control_indices, solver_diagnostics, 'incomplete_assignment_priorities')
-    slot_to_case = np.repeat(np.arange(n_exp), active_demands)
-    if metric == "precomputed":
-        exact_weights, denominator = _scipy_integer_weights(data, final_h, shift=0,
-                                                            certified_proposal=_certified_proposal)
-        if exact_weights is None:
-            return _solve_exact_cost_flow(rows, cols, data, active_demands,
-                active_coverage_priority, valid_indices, unique_candidates,
-                all_control_indices, solver_diagnostics, 'costs_exceed_exact_float64_integer_range')
-        data = exact_weights
-        if solver_diagnostics is not None:
-            solver_diagnostics.update(cost_arithmetic='exact_binary_scaled_integers',
-                                      cost_unit_denominator=str(denominator))
-    final_w = n_cand if complete_precomputed else n_cand + final_h
-    matrix_dtype = np.float64 if active_coverage_priority.any() or metric == "precomputed" else np.float32
-    extra_slot_penalty, coverage_penalty = ((0., 0.) if complete_precomputed else
-        _assignment_penalty_levels(final_h,
-            max((abs(float(value)) for value in data), default=0.0),
-            prioritize_coverage=bool(active_coverage_priority.any())))
+            all_control_indices, solver_diagnostics, 'costs_exceed_exact_float64_integer_range')
+    weights, arithmetic, denominator = positive
     if solver_diagnostics is not None:
-        solver_diagnostics.update(unmatched_slot_penalty=extra_slot_penalty,
-                                  coverage_penalty=coverage_penalty)
+        solver_diagnostics.update(cost_arithmetic=arithmetic)
+        if denominator is not None:
+            solver_diagnostics.update(cost_unit_denominator=str(denominator))
 
-    total_elements = final_h * final_w
-    bytes_per_cost = np.dtype(matrix_dtype).itemsize
-    safety_limit = 500_000_000
-
-    if total_elements > safety_limit:
+    if n_slots * n_cand > 500_000_000:
         logger.warning(
-            f"Dense matrix allocation too large: {final_h}x{final_w} ({total_elements/1e9:.2f} billion elements). "
-            f"This requires ~{total_elements * bytes_per_cost / 1e9:.2f} GB of RAM for the matrix, "
-            f"and ~{(total_elements * bytes_per_cost * 4) / 1e9:.2f} GB during processing.\n"
+            f"Dense matrix allocation too large: {n_slots}x{n_cand} ({n_slots * n_cand/1e9:.2f} billion elements). "
+            f"This requires ~{n_slots * n_cand * 8 / 1e9:.2f} GB of RAM for the matrix.\n"
             "Use a lower ratio or solver='scipy_sparse' or solver='mcf' if dense allocation exceeds available memory."
         )
-
-    logger.debug(f"Allocating cost matrix: {final_h}x{final_w} ({matrix_dtype.__name__})")
-    augmented_cost = np.full((final_h, final_w), extra_slot_penalty, dtype=matrix_dtype)
-    slot_offsets = np.concatenate(([0], np.cumsum(active_demands)))
-    for active_row, needs_coverage in enumerate(active_coverage_priority):
-        if needs_coverage:
-            augmented_cost[int(slot_offsets[active_row]), n_cand:] = coverage_penalty
-
-    cost_coo = coo_matrix((data, (rows, cols)), shape=(n_exp, n_cand))
-    dense_small = np.full((n_exp, n_cand), np.inf, dtype=matrix_dtype)
-    dense_small[cost_coo.row, cost_coo.col] = cost_coo.data
-
-    del cost_coo, rows, cols, data
-
-    augmented_cost[:, :n_cand] = dense_small[slot_to_case]
-
-    del dense_small
-
-    r_ind, c_ind = linear_sum_assignment(augmented_cost)
-    del augmented_cost
-
-    matches = {}
-    for r, c in zip(r_ind, c_ind):
-        if c < n_cand:
-            active_row_idx = int(slot_to_case[r])
-            original_subset_idx = valid_indices[active_row_idx]
-            control_id = all_control_indices[unique_candidates[c]]
-            matches.setdefault(int(original_subset_idx), []).append(int(control_id))
-
-    return matches
+    cases, chosen = _assign_edges(rows, cols, weights, active_demands, active_coverage_priority,
+                                  n_cand, _full_assignment_dense, solver_diagnostics)
+    return _matches_from_pairs(cases, chosen, valid_indices, unique_candidates, all_control_indices)
 
 
 def solve_optimal_assignment_scipy_sparse(
@@ -563,9 +674,11 @@ def solve_optimal_assignment_scipy_sparse(
     _certified_proposal=False,
     _validated_candidates=False,
 ) -> Dict[int, List[int]]:
-    """Assign controls from precomputed candidate distances with SciPy's sparse LAPJVsp.
+    """Assign controls from precomputed candidate distances with SciPy's sparse solvers.
 
-    Each slot gets its own dummy column carrying the unmatched-slot penalty.
+    The coverage and slot counts come from exact maximum matchings and the costs from
+    sparse LAPJVsp assignments that match every row of their graph
+    (:func:`_lexicographic_slots`).
     """
     if precomputed is None:
         raise ValueError("SciPy sparse assignment requires precomputed candidate distances.")
@@ -599,116 +712,46 @@ def solve_optimal_assignment_scipy_sparse(
         keep = (mapped >= 0) & np.isfinite(costs) & (costs <= threshold)
         return (mapped, costs) if keep.all() else (mapped[keep], costs[keep])
 
-    counts = np.empty(len(valid_indices), dtype=np.int64)
-    max_cost = 0.0
-    for i, row in enumerate(valid_indices):
-        if _validated_candidates:
-            counts[i] = len(candidate_lists[row])
-        else:
-            _, row_costs = eligible_row(row)
-            counts[i] = len(row_costs)
+    row_edges = [eligible_row(row) for row in valid_indices]
+    counts = np.fromiter((len(row_costs) for _, row_costs in row_edges), dtype=np.int64, count=len(row_edges))
     if not counts.any():
         return {}
     active_demands = row_demands[valid_indices]
     active_coverage = coverage[valid_indices]
     n_slots = int(active_demands.sum())
-    slot_to_case = np.repeat(np.arange(len(valid_indices)), active_demands)
+    rows = np.repeat(np.arange(len(counts)), counts)
+    cols = np.concatenate([row_columns for row_columns, _ in row_edges])
+    costs = np.concatenate([row_costs for _, row_costs in row_edges]).astype(np.float64, copy=False)
+    del row_edges
 
     def exact_flow(reason):
-        columns, distances = zip(*(eligible_row(row) for row in valid_indices))
-        return _solve_exact_cost_flow(
-            np.repeat(np.arange(len(counts)), counts), np.concatenate(columns),
-            np.concatenate(distances), active_demands, active_coverage,
+        return _solve_exact_cost_flow(rows, cols, costs, active_demands, active_coverage,
             valid_indices, unique_candidates, all_control_indices, solver_diagnostics, reason)
 
-    # Precomputed distances never use float dummy penalties: an incomplete assignment goes
-    # to the exact integer flow.
-    complete_precomputed = False
-    if metric == "precomputed":
-        complete_precomputed = _has_complete_assignment(
-            len(counts), n_controls, np.repeat(np.arange(len(counts)), counts),
-            np.concatenate([eligible_row(row)[0] for row in valid_indices]), active_demands)
-        if not complete_precomputed:
-            return exact_flow('incomplete_assignment_priorities')
-
-    use_dummies = not complete_precomputed
-    sizes = counts[slot_to_case] + int(use_dummies)
-    offsets = np.r_[0, np.cumsum(sizes)]
-    if max(int(offsets[-1]), n_controls + n_slots * use_dummies) >= np.iinfo(np.int32).max:
-        raise ValueError('Expanded assignment graph exceeds the SciPy int32 edge-index range')
-
-    indices = np.empty(int(offsets[-1]), dtype=np.int32)
-    costs = np.empty(len(indices), dtype=np.float64)
-    slot_start = 0
-    for row, (input_row, demand) in enumerate(zip(valid_indices, active_demands)):
-        row_columns, row_costs = eligible_row(input_row)
-        slot_end = slot_start + demand
-        index_block = indices[offsets[slot_start]:offsets[slot_end]].reshape(demand, sizes[slot_start])
-        cost_block = costs[offsets[slot_start]:offsets[slot_end]].reshape(index_block.shape)
-        index_block[:, :counts[row]] = row_columns
-        cost_block[:, :counts[row]] = row_costs
-        if len(row_costs):
-            max_cost = max(max_cost, abs(float(row_costs.min())), abs(float(row_costs.max())))
-        slot_start = slot_end
-    extra_penalty, coverage_penalty = ((0., 0.) if not use_dummies else
-        _assignment_penalty_levels(n_slots, max_cost, prioritize_coverage=bool(active_coverage.any())))
-    if use_dummies:
-        dummy_offsets = offsets[1:] - 1
-        indices[dummy_offsets] = n_controls + np.arange(n_slots)
-        costs[dummy_offsets] = extra_penalty
-        first_slots = np.r_[0, np.cumsum(active_demands)[:-1]]
-        costs[dummy_offsets[first_slots[active_coverage]]] = coverage_penalty
-    if solver_diagnostics is not None:
-        solver_diagnostics.update(sparse_edge_assembly_sec=perf_counter() - started,
-                                  unmatched_slot_penalty=extra_penalty, coverage_penalty=coverage_penalty)
     weighting_started = perf_counter()
-    if metric != "precomputed" and costs.min() > 0:
-        # Already strictly positive, so SciPy will retain every edge as supplied.
-        weights = costs
-        arithmetic = 'unshifted_positive_costs'
-    else:
-        arithmetic = 'exact_sparse_weight_shift'
-        weights = costs if metric != "precomputed" else None
-        if weights is not None:
-            # Bound temporary storage for the exact shift check on large graphs.
-            for start in range(0, len(costs), 1_000_000):
-                block = costs[start:start + 1_000_000]
-                if _exact_sparse_weight_shift(block) is None:
-                    weights = None
-                    break
-            if weights is not None:
-                weights += 1
-        if weights is None:
-            weights, denominator = _scipy_integer_weights(
-                costs, n_slots, shift=1, certified_proposal=metric == "precomputed" and _certified_proposal)
-            if weights is None:
-                return exact_flow('costs_exceed_exact_float64_integer_range')
-            arithmetic = 'exact_binary_scaled_integers'
-            if solver_diagnostics is not None:
-                solver_diagnostics['cost_unit_denominator'] = str(denominator)
+    positive = _positive_weights(costs, metric, n_slots + n_controls, _certified_proposal)
+    if positive is None:
+        return exact_flow('costs_exceed_exact_float64_integer_range')
+    weights, arithmetic, denominator = positive
+    if denominator is not None and solver_diagnostics is not None:
+        solver_diagnostics['cost_unit_denominator'] = str(denominator)
     graph_started = perf_counter()
-    graph = csr_matrix((weights, indices, offsets.astype(np.int32)),
-                       shape=(n_slots, n_controls + n_slots * use_dummies))
+    graph, slot_row, first_slot = _slot_graph(rows, cols, weights, active_demands, n_controls)
     if not _validated_candidates:
         graph.sum_duplicates()
+    priority = np.flatnonzero(active_coverage & (counts > 0))
     solver_started = perf_counter()
-    slot_rows, selected_cols = min_weight_full_bipartite_matching(graph)
+    assigned = _lexicographic_slots(graph, slot_row, first_slot, priority,
+                                    _full_assignment_sparse, solver_diagnostics)
     if solver_diagnostics is not None:
         solver_diagnostics.update(cost_arithmetic=arithmetic,
+                                  sparse_edge_assembly_sec=weighting_started - started,
                                   sparse_weighting_sec=graph_started - weighting_started,
                                   sparse_csr_sec=solver_started - graph_started,
                                   sparse_scipy_sec=perf_counter() - solver_started)
-
-    matches: Dict[int, List[int]] = {}
-    for slot_row, selected_col in zip(slot_rows.tolist(), selected_cols.tolist()):
-        if selected_col >= n_controls:
-            continue
-        active_row = int(slot_to_case[slot_row])
-        input_row = valid_indices[active_row]
-        control_position = unique_candidates[selected_col]
-        control_id = all_control_indices[control_position]
-        matches.setdefault(int(input_row), []).append(int(control_id))
-    return matches
+    filled = np.flatnonzero(assigned >= 0)
+    return _matches_from_pairs(slot_row[filled], assigned[filled], valid_indices,
+                               unique_candidates, all_control_indices)
 
 _WORKER_SOLVE = None
 
@@ -919,7 +962,6 @@ def solve_optimal_assignment_mcf(
     if solver_diagnostics is not None:
         solver_diagnostics.update(cost_arithmetic='exact_binary_scaled_int64',
             cost_unit_denominator=str(denominator),
-            unmatched_slot_penalty=None, coverage_penalty=None,
             exact_unmatched_penalty=str(extra_penalty_int),
             exact_coverage_penalty=str(coverage_penalty_int))
 
