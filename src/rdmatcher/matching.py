@@ -1,10 +1,13 @@
+import heapq
+
 import numpy as np
 import pandas as pd
+from numba import njit
 from scipy.optimize import linear_sum_assignment
 from scipy.spatial.distance import cdist
 from scipy.sparse import bmat, csr_matrix
 from scipy.sparse.csgraph import (breadth_first_order, connected_components,
-                                  min_weight_full_bipartite_matching, maximum_bipartite_matching)
+                                  maximum_flow)
 from collections import Counter
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from fractions import Fraction
@@ -155,16 +158,98 @@ def _scipy_integer_weights(costs, slots, shift, *, certified_proposal=False):
     return np.asarray([v + shift for v in integers], dtype=np.float64), denominator
 
 
+@njit(cache=True)
+def _shortest_augmenting_path(indptr, indices, data, n_cols):
+    """Minimum-weight assignment of every row of a CSR graph (rows <= columns).
+
+    Successive shortest augmenting paths with dual potentials (the Jonker-Volgenant
+    augmentation as in SciPy's dense ``linear_sum_assignment``), with a binary heap over the
+    stored edges. Returns ``(column of each row, feasible)``.
+    """
+    n_rows = len(indptr) - 1
+    u = np.zeros(n_rows)
+    v = np.zeros(n_cols)
+    col4row = np.full(n_rows, -1, np.int64)
+    row4col = np.full(n_cols, -1, np.int64)
+    shortest = np.full(n_cols, np.inf)
+    path = np.full(n_cols, -1, np.int64)
+    done = np.zeros(n_cols, np.bool_)
+    touched = np.empty(n_cols, np.int64)
+    rows_seen = np.empty(n_rows, np.int64)
+    for cur in range(n_rows):
+        n_touched = 0
+        n_seen = 0
+        min_val = 0.0
+        i = cur
+        sink = -1
+        heap = [(0.0, np.int64(0))]
+        heap.pop()
+        while sink == -1:
+            rows_seen[n_seen] = i
+            n_seen += 1
+            for p in range(indptr[i], indptr[i + 1]):
+                j = indices[p]
+                if done[j]:
+                    continue
+                reduced = min_val + data[p] - u[i] - v[j]
+                if reduced < shortest[j]:
+                    if shortest[j] == np.inf:
+                        touched[n_touched] = j
+                        n_touched += 1
+                    shortest[j] = reduced
+                    path[j] = i
+                    heapq.heappush(heap, (reduced, np.int64(j)))
+            j = -1
+            while len(heap):
+                reduced, k = heapq.heappop(heap)
+                if not done[k] and reduced == shortest[k]:
+                    j = k
+                    break
+            if j == -1:
+                return col4row, False
+            min_val = shortest[j]
+            done[j] = True
+            if row4col[j] == -1:
+                sink = j
+            else:
+                i = row4col[j]
+        u[cur] += min_val
+        for k in range(1, n_seen):
+            u[rows_seen[k]] += min_val - shortest[col4row[rows_seen[k]]]
+        for k in range(n_touched):
+            if done[touched[k]]:
+                v[touched[k]] -= min_val - shortest[touched[k]]
+        j = sink
+        while True:
+            i = path[j]
+            row4col[j] = i
+            previous = col4row[i]
+            col4row[i] = j
+            j = previous
+            if i == cur:
+                break
+        for k in range(n_touched):
+            shortest[touched[k]] = np.inf
+            done[touched[k]] = False
+            path[touched[k]] = -1
+    return col4row, True
+
+
 def _full_assignment_sparse(graph):
     """Column of each row in a minimum-weight assignment that matches every row.
 
-    ``graph`` has at most as many rows as columns and strictly positive weights (SciPy
-    treats a stored zero as a missing edge); the callers guarantee that such an
-    assignment exists.
+    ``graph`` has at most as many rows as columns and strictly positive weights; the
+    callers guarantee that such an assignment exists. Solved by
+    :func:`_shortest_augmenting_path` on the stored edges. SciPy's sparse LAPJVsp
+    (``min_weight_full_bipartite_matching``) is not used: on near-tied costs over graphs
+    where rows compete for few columns (coverage and fill cores, deficient components) it
+    took minutes where this takes a fraction of a second.
     """
-    rows, cols = min_weight_full_bipartite_matching(graph)
-    result = np.empty(graph.shape[0], dtype=np.int64)
-    result[rows] = cols
+    graph = graph.tocsr()
+    result, feasible = _shortest_augmenting_path(graph.indptr, graph.indices,
+                                                 np.asarray(graph.data, dtype=np.float64), graph.shape[1])
+    if not feasible:
+        raise ValueError('no full matching exists')
     return result
 
 
@@ -179,27 +264,94 @@ def _full_assignment_dense(graph):
     return result
 
 
-def _alternating_reach(graph, row_match):
+def _case_rows(slot_row):
+    """Collapse slot rows to cases: (case of each slot as 0..m-1, first slot of each case, slots per case).
+
+    Slot rows of a case repeat its edges, so a matching or reachability question on the slot
+    graph can be answered on the case graph with one row per case and the case's slot count as
+    its capacity, which has 1/k of the slot graph's edges at ratio 1:k.
+    """
+    cases, first, case_of_slot, count = np.unique(slot_row, return_index=True, return_inverse=True,
+                                                  return_counts=True)
+    return case_of_slot.astype(np.int64), first, count.astype(np.int64)
+
+
+def _maximum_matching(graph, slot_row=None):
+    """Column of each row in a maximum matching of ``graph`` (``-1`` if unmatched).
+
+    Dinic's maximum flow on the network source -> rows -> columns -> sink, which on unit
+    capacities is Hopcroft-Karp, O(E sqrt(V)). With ``slot_row`` (the case of each row; rows of
+    a case have identical edges), the flow runs on the case graph with capacity equal to the
+    case's number of rows and is then spread over the case's rows, which gives a maximum
+    matching of the slot graph with 1/k of the edges. SciPy's ``maximum_bipartite_matching``
+    is not used: its search does not prune dead ends, and on slot graphs with a deficient part
+    it ran for hours on a graph of 4,152 rows and 554,312 edges.
+    """
+    n_rows, n_cols = graph.shape
+    if slot_row is None:
+        case_of_slot, first, capacity = np.arange(n_rows), np.arange(n_rows), np.ones(n_rows, dtype=np.int64)
+        cases = graph
+    else:
+        case_of_slot, first, capacity = _case_rows(np.asarray(slot_row))
+        cases = graph[first]
+    n_cases = cases.shape[0]
+    source, sink = n_cases + n_cols, n_cases + n_cols + 1
+    tails = np.concatenate((np.full(n_cases, source, dtype=np.int32),
+                            np.repeat(np.arange(n_cases, dtype=np.int32), np.diff(cases.indptr)),
+                            np.arange(n_cases, n_cases + n_cols, dtype=np.int32)))
+    heads = np.concatenate((np.arange(n_cases, dtype=np.int32), (n_cases + cases.indices).astype(np.int32),
+                            np.full(n_cols, sink, dtype=np.int32)))
+    caps = np.concatenate((capacity.astype(np.int32), np.ones(cases.nnz + n_cols, dtype=np.int32)))
+    network = csr_matrix((caps, (tails, heads)), shape=(sink + 1, sink + 1))
+    del tails, heads, caps
+    flow = maximum_flow(network, source, sink, method='dinic').flow.tocoo()
+    del network
+    used = (flow.data > 0) & (flow.row < n_cases) & (flow.col >= n_cases) & (flow.col < source)
+    pair_case, pair_col = flow.row[used].astype(np.int64), flow.col[used].astype(np.int64) - n_cases
+    del flow
+    order = np.lexsort((pair_col, pair_case))                  # by case, then column (deterministic)
+    pair_case, pair_col = pair_case[order], pair_col[order]
+    # the j-th matched control of a case goes to the case's j-th row
+    rank = np.arange(len(pair_case)) - np.searchsorted(pair_case, pair_case, side='left')
+    slots_of_case = np.argsort(case_of_slot, kind='stable')
+    slot_start = np.searchsorted(case_of_slot[slots_of_case], np.arange(n_cases), side='left')
+    match = np.full(n_rows, -1, dtype=np.int64)
+    match[slots_of_case[slot_start[pair_case] + rank]] = pair_col
+    return match
+
+
+def _alternating_reach(graph, row_match, slot_row=None):
     """Rows and columns reachable from unmatched rows along alternating paths.
 
     ``row_match`` is a maximum matching (column per row, ``-1`` if unmatched). The
     reached rows are exactly the rows that some maximum matching leaves unmatched, the
     reached columns are their neighbours, and every maximum matching matches each
     reached column to a reached row and each unreached row to an unreached column
-    (Dulmage-Mendelsohn decomposition).
+    (Dulmage-Mendelsohn decomposition). With ``slot_row``, rows of a case have identical
+    edges, so reaching one row of a case reaches all its columns and hence all its rows; the
+    search runs on the case graph and is expanded to the case's rows.
     """
     n_rows, n_cols = graph.shape
+    if slot_row is None:
+        case_of_slot, first = np.arange(n_rows), np.arange(n_rows)
+        cases = graph
+    else:
+        case_of_slot, first, _ = _case_rows(np.asarray(slot_row))
+        cases = graph[first]
+    n_cases = cases.shape[0]
     matched = np.flatnonzero(row_match >= 0)
-    unmatched = np.flatnonzero(row_match < 0)
-    source = n_rows + n_cols
-    tails = np.concatenate((np.full(len(unmatched), source),
-                            np.repeat(np.arange(n_rows), np.diff(graph.indptr)),
-                            n_rows + row_match[matched]))
-    heads = np.concatenate((unmatched, n_rows + graph.indices, matched))
+    open_cases = np.unique(case_of_slot[row_match < 0])
+    source = n_cases + n_cols
+    tails = np.concatenate((np.full(len(open_cases), source, dtype=np.int32),
+                            np.repeat(np.arange(n_cases, dtype=np.int32), np.diff(cases.indptr)),
+                            (n_cases + row_match[matched]).astype(np.int32)))
+    heads = np.concatenate((open_cases.astype(np.int32), (n_cases + cases.indices).astype(np.int32),
+                            case_of_slot[matched].astype(np.int32)))
     walk = csr_matrix((np.ones(len(tails), dtype=np.int8), (tails, heads)), shape=(source + 1, source + 1))
+    del tails, heads
     reached = np.zeros(source + 1, dtype=bool)
     reached[breadth_first_order(walk, source, directed=True, return_predecessors=False)] = True
-    return reached[:n_rows], reached[n_rows:source]
+    return reached[:n_cases][case_of_slot], reached[n_cases:source]
 
 
 def _covering_assignment(graph, forced_rows, full_assignment):
@@ -246,7 +398,7 @@ def _lexicographic_slots(graph, slot_row, first_slot, priority, full_assignment,
     """
     n_slots, n_controls = graph.shape
     assigned = np.full(n_slots, -1, dtype=np.int64)
-    matching = maximum_bipartite_matching(graph, perm_type='column')
+    matching = _maximum_matching(graph, slot_row)
     stages = dict(requested_slots=int(n_slots), filled_slots=int(np.count_nonzero(matching >= 0)),
                   priority_cases=int(len(priority)))
     if diagnostics is not None:
@@ -261,7 +413,7 @@ def _lexicographic_slots(graph, slot_row, first_slot, priority, full_assignment,
     if len(priority):
         firsts = first_slot[priority]
         first_graph = graph[firsts]
-        first_match = maximum_bipartite_matching(first_graph, perm_type='column')
+        first_match = _maximum_matching(first_graph)
         stages['covered_priority_cases'] = int(np.count_nonzero(first_match >= 0))
         if stages['covered_priority_cases'] < len(priority):
             open_rows, open_cols = _alternating_reach(first_graph, first_match)
@@ -274,14 +426,14 @@ def _lexicographic_slots(graph, slot_row, first_slot, priority, full_assignment,
             keep = ~np.isin(slot_row, slot_row[firsts[open_rows]])
             slots, controls = slots[keep], controls[~open_cols]
             graph = graph[slots][:, controls]
-            matching = maximum_bipartite_matching(graph, perm_type='column')
+            matching = _maximum_matching(graph, slot_row[slots])
 
     if np.all(matching >= 0):
         stages['structure'] = 'coverage_core'
         if len(slots):
             assigned[slots] = controls[full_assignment(graph)]
         return assigned
-    open_rows, open_cols = _alternating_reach(graph, matching)
+    open_rows, open_cols = _alternating_reach(graph, matching, slot_row[slots])
     if not open_rows.all():
         assigned[slots[~open_rows]] = controls[~open_cols][full_assignment(graph[~open_rows][:, ~open_cols])]
     core = graph[open_rows][:, open_cols]
@@ -406,7 +558,7 @@ def _solve_exact_cost_flow(rows, cols, costs, demands, coverage, valid_indices,
     denominator represents all costs without quantization. Successive shortest
     paths run on Python integers, which also handles incomplete assignments
     without floating-point dummy penalties. A graph too large for this flow's memory
-    budget is solved by SciPy on the float64 costs instead (`_solve_float_sparse`).
+    budget is solved by the sparse solver on the float64 costs instead (`_solve_float_sparse`).
     """
     from heapq import heappop, heappush
     n_rows, n_controls = len(demands), len(controls)
@@ -674,10 +826,10 @@ def solve_optimal_assignment_scipy_sparse(
     _certified_proposal=False,
     _validated_candidates=False,
 ) -> Dict[int, List[int]]:
-    """Assign controls from precomputed candidate distances with SciPy's sparse solvers.
+    """Assign controls from precomputed candidate distances with sparse solvers.
 
     The coverage and slot counts come from exact maximum matchings and the costs from
-    sparse LAPJVsp assignments that match every row of their graph
+    sparse shortest-augmenting-path assignments that match every row of their graph
     (:func:`_lexicographic_slots`).
     """
     if precomputed is None:

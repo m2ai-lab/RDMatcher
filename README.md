@@ -205,7 +205,8 @@ optimizes, in this order:
 distance, without regard to which cases receive the slots.
 
 The priorities are enforced exactly, without penalty costs. Maximum bipartite matchings
-(integer arithmetic) settle the two counts. If every slot can be filled, one assignment that
+(integer arithmetic; Dinic's maximum flow, which is Hopcroft-Karp on a bipartite graph) settle
+the two counts. If every slot can be filled, one assignment that
 fills every slot is solved. Otherwise the matchings identify the controls that every optimum
 must give to cases that compete for too few controls, and those parts are solved as
 assignments that use every such control and the first slot of every case that must be covered.
@@ -1096,7 +1097,7 @@ Choose a global backend in `ExecutionOptions`, independently of Optimal/Hybrid:
 
 | `solver` | Representation | Dependency / trade-off |
 | --- | --- | --- |
-| `"scipy_sparse"` | Sparse minimum-weight bipartite assignments (LAPJVsp). | Default, supplied by SciPy; retains sparse structure. |
+| `"scipy_sparse"` | Sparse minimum-weight bipartite assignments on the stored edges (shortest augmenting paths, compiled with Numba); counts from SciPy's maximum flow. | Default; retains sparse structure. |
 | `"hungarian"` | Dense assignment matrices with ineligible costs. | Supplied by SciPy; memory scales with the dense residual matrix. |
 | `"mcf"` | Min-cost-flow network with integerized costs. | Optional OR-Tools; inspect numerical scaling and rounding. |
 
@@ -1123,9 +1124,8 @@ optional MCF solver after installing the `mcf` extra; it is not needed
 to import or run the default solver.
 
 The sparse path uses a positive cost shift so true zero-cost edges remain represented.
-The shifted weights are exact: the shift is verified exactly in floating point, or the costs are
-converted to exact binary integers. Distinct original costs therefore stay distinct, except on the
-float64 fallback used when the exact form would exceed the memory budget. A candidate preservation certificate
+The solver compares shifted floating-point costs. Original costs that become equal after
+shifting are indistinguishable to the solver. A candidate preservation certificate
 cannot repair numerical loss in a solver. Compare objectives on the original distances
 when investigating small differences. Different pair sets are equivalent when they
 satisfy the same assignment priorities and have equal original-distance cost.
@@ -1403,7 +1403,7 @@ propensity exclusions. Different optimal pairs can exist when costs tie.
 optimality guarantee.
 
 Precomputed costs use exact binary integer scaling, without decimal quantization.
-Optimal assignments use compiled SciPy with exactly represented integer input
+Optimal assignments use the compiled sparse assignment solver with exactly represented integer input
 weights; an independent exact check validates its result, including any effects of
 floating-point solver arithmetic. Unverified internal calls retain a conservative
 arithmetic-range guard. Costs outside the supported input-weight range use an
@@ -1411,7 +1411,7 @@ arbitrary-integer min-cost-flow fallback. Precomputed MCF also uses exact binary
 integer range is insufficient; the fixed MCF scale applies to feature-computed
 matching. Fallbacks are recorded in `assignment_diagnostics_`, including exact
 objective numerator/denominator where applicable. The exact fallback has a 128 MiB
-estimated graph-memory budget. Larger problems are solved by SciPy on the float64
+estimated graph-memory budget. Larger problems are solved by the sparse solver on the float64
 costs as supplied (the coverage and slot counts remain exact); `assignment_diagnostics_` then reports `cost_arithmetic='float64'`
 and `exact_arithmetic_exceeded_memory_budget=True`.
 

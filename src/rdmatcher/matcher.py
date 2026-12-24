@@ -454,8 +454,8 @@ class Matcher:
         fuzzy_threshold_limit : float, optional
             Maximum distance for fuzzy matches. Defaults to ``threshold``.
         solver : {None, "hungarian", "mcf", "scipy_sparse"}, optional
-            Global assignment backend. Defaults to SciPy's sparse minimum-weight
-            full bipartite matching (LAPJVsp).
+            Global assignment backend. Defaults to sparse minimum-weight assignments
+            on the stored edges (shortest augmenting paths).
         return_candidate_graph : bool, default=False
             Return the candidate graph without running either allocation phase.
 
